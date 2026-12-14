@@ -1,5 +1,6 @@
 #include "port/psp/PspMovieDecode.h"
 #include "port/psp/PspAudioDecode.h"
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -48,6 +49,7 @@ void MovieFile::close()
 {
 	if (file) fclose(file);
 	file = nullptr;
+	free(readBuffer); readBuffer = nullptr;
 	free(sequence.ws); sequence = {};
 	for (u8*& frame : frames) { free(frame); frame = nullptr; }
 	free(packet); packet = nullptr;
@@ -59,6 +61,9 @@ bool MovieFile::open(const char* path)
 	close(); failure = nullptr;
 	file = fopen(path, "rb");
 	if (!file) { fail("cannot open movie"); return false; }
+	// Records are small: the default 1 KiB buffer turns each into many reads.
+	readBuffer = (char*)memalign(64, 32 * 1024);
+	if (readBuffer) setvbuf(file, readBuffer, _IOFBF, 32 * 1024);
 	if (fseek(file, 0, SEEK_END) || ftell(file) < 68 || ftell(file) > 0x7fffffffL) {
 		fail("invalid movie length"); close(); return false;
 	}

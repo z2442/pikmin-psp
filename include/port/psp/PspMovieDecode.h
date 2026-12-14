@@ -28,6 +28,7 @@ private:
 	bool read(void* data, u32 size);
 	int fail(const char* reason);
 	FILE* file = nullptr;
+	char* readBuffer = nullptr; // stdio storage, kept until the file closes.
 	SeqObj sequence = {};
 	u8* frames[2] = {};
 	u8* packet = nullptr;

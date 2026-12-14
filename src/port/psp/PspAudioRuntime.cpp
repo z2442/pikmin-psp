@@ -159,6 +159,7 @@ void audioUnlock() { if (sLock >= 0) sceKernelSignalSema(sLock, 1); }
 
 void audioLogReset()
 {
+#if defined(PIKMIN_PSP_LOGS)
 	char path[512];
 	if (!resolvePath(path, sizeof(path), "audio.log")) return;
 	SceUID file = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
@@ -167,10 +168,13 @@ void audioLogReset()
 		sceIoWrite(file, header, sizeof(header) - 1);
 		sceIoClose(file);
 	}
+#endif
 }
 
+// Every line opens, appends to and closes a file: far too slow for regular play.
 void audioLog(const char* format, ...)
 {
+#if defined(PIKMIN_PSP_LOGS)
 	char line[192], path[512];
 	va_list args;
 	va_start(args, format);
@@ -184,6 +188,7 @@ void audioLog(const char* format, ...)
 		sceIoWrite(file, line, length);
 		sceIoClose(file);
 	}
+#endif
 }
 
 void audioDrainCompletions()

@@ -197,8 +197,10 @@ int sceIoWrite(SceUID fd, const void* data, SceSize size)
 }
 SceOff sceIoLseek(SceUID fd, SceOff offset, int whence)
 { off_t result = lseek(fd, offset, whence); return result < 0 ? ioFailure() : result; }
+int statCalls;
 int sceIoGetstat(const char* path, SceIoStat* output)
 {
+	++statCalls;
 	if (rejectStorageRootStat && (!strcmp(path, "ms0:/") || !strcmp(path, "ef0:/"))) return errorCode(EINVAL);
 	struct stat info;
 	if (stat(nativePath(path).c_str(), &info) < 0) return ioFailure();
@@ -297,6 +299,10 @@ void basicSave()
 	CARDInit(); assert(!CARDProbe(-1) && !CARDProbe(2));
 	assert(CARDOpen(0, "missing", nullptr) == CARD_RESULT_NOCARD);
 	assert(CARDProbe(0) && CARDProbe(1));
+	// The main loop probes every frame; that must not reach storage.
+	const int probeStats = statCalls;
+	for (u32 i = 0; i < 1000; ++i) assert(CARDProbe(0) && CARDProbe(1));
+	assert(statCalls == probeStats);
 	assert(CARDMountAsync(0, nullptr, nullptr, callback) == 0 && callbackCalls == 1);
 	assert(CARDCheckAsync(0, callback) == 0 && callbackCalls == 2);
 	s32 bytes, files; assert(CARDFreeBlocks(0, &bytes, &files) == 0 && bytes == (s32)kCapacity && files == 127);

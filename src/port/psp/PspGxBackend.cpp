@@ -431,6 +431,11 @@ void recordFrameTimings()
 {
 	sTimings.draws += sDebugDrawCalls;
 	sTimings.vertices += sDebugVertexCount;
+#if !defined(PIKMIN_PSP_LOGS)
+	// Regular builds never write to the Memory Stick for diagnostics.
+	sTimings = {};
+	return;
+#endif
 	if (++sTimings.frames < 120) return;
 	u32 now = sceKernelGetSystemTimeLow();
 	u32 elapsed = now - sTimings.start;

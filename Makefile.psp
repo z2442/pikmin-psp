@@ -7,6 +7,10 @@ PSP_ENABLE_GPROF ?= 0
 # gPspRemotePad over PSPLink. Output is kept apart from the normal build.
 PSP_ENABLE_REMOTE ?= 0
 PSP_REMOTE_ENABLED := $(filter 1 ON on TRUE true YES yes,$(PSP_ENABLE_REMOTE))
+# performance.log and audio.log cost Memory Stick writes during play, so only
+# the development and profiling builds keep them unless asked.
+PSP_ENABLE_LOGS ?= $(if $(filter 1 ON on TRUE true YES yes,$(PSP_ENABLE_REMOTE) $(PSP_ENABLE_GPROF)),1,0)
+PSP_LOGS_ENABLED := $(filter 1 ON on TRUE true YES yes,$(PSP_ENABLE_LOGS))
 PSP_GPROF_ENABLED := $(filter 1 ON on TRUE true YES yes,$(PSP_ENABLE_GPROF))
 PSP_ENABLE_LTO ?= $(if $(filter game,$(PSP_BUILD)),$(if $(PSP_GPROF_ENABLED),0,1),0)
 PSP_LTO_ENABLED := $(filter 1 ON on TRUE true YES yes,$(PSP_ENABLE_LTO))
@@ -100,6 +104,9 @@ endif
 ifneq ($(PSP_REMOTE_ENABLED),)
 CFLAGS += -DPIKMIN_PSP_REMOTE=1
 endif
+ifneq ($(PSP_LOGS_ENABLED),)
+CFLAGS += -DPIKMIN_PSP_LOGS=1
+endif
 LIBS := -lintrafont -lpspgum -lpspgu -lpsppower -lpsprtc -lm -lstdc++
 ifneq ($(PSP_GPROF_ENABLED),)
 CFLAGS += -DPIKMIN_PSP_GPROF=1 -pg -fno-omit-frame-pointer -fno-optimize-sibling-calls
@@ -153,10 +160,10 @@ $(BUILD_DIR)/obj/hvqm4dec/%.o: src/hvqm4dec/%.c
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -MMD -MP -x c++ -c $< -o $@
 
-# Switching LTO in this shared output directory must rebuild every object.
+# Switching LTO or logs in this shared output directory must rebuild every object.
 # Keep the stamp's time stable when the mode has not changed.
 $(BUILD_DIR)/.lto-enabled: psp-build-config-force | $(BUILD_DIR)
-	@printf '%s\n' '$(if $(PSP_LTO_ENABLED),1,0)' > $@.tmp
+	@printf '%s\n' '$(if $(PSP_LTO_ENABLED),1,0)$(if $(PSP_LOGS_ENABLED),-logs)' > $@.tmp
 	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
 
 $(OBJS): Makefile.psp $(BUILD_DIR)/.lto-enabled

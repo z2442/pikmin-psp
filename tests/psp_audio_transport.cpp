@@ -5,13 +5,20 @@
 #include <cstdio>
 
 static u32 cpuWriteBytes, cpuReadBytes, meWriteBytes, meReadBytes, channelFlushes;
+static u32 storagePosition, asyncDelay, asyncPolls, asyncWaits;
+static int asyncBytes = -1;
 static void resetCounts() { cpuWriteBytes = cpuReadBytes = meWriteBytes = meReadBytes = channelFlushes = 0; }
 extern "C" {
 void sceKernelDcacheWritebackRange(const void*, unsigned int bytes) { cpuWriteBytes += bytes; }
 void sceKernelDcacheInvalidateRange(const void*, unsigned int bytes) { cpuReadBytes += bytes; }
 void meLibDcacheInvalidateRange(u32, u32 bytes) { meReadBytes += bytes; }
 void meLibDcacheWritebackRange(u32, u32 bytes) { meWriteBytes += bytes; }
-int sceIoRead(SceUID, void* destination, SceSize bytes) { memset(destination, 0x5a, bytes); return bytes; }
+// Storage holds an increasing byte pattern; asynchronous reads stay pending
+// until asyncDelay polls have passed.
+int sceIoRead(SceUID, void* destination, SceSize bytes) { for (u32 i = 0; i < bytes; ++i) static_cast<u8*>(destination)[i] = storagePosition++ * 7; return bytes; }
+int sceIoReadAsync(SceUID file, void* destination, SceSize bytes) { assert(asyncBytes < 0 && uintptr_t(destination) % 64 == 0); asyncBytes = sceIoRead(file, destination, bytes); asyncPolls = asyncDelay; return 0; }
+int sceIoPollAsync(SceUID, SceInt64* result) { assert(asyncBytes >= 0); if (asyncPolls) { --asyncPolls; return 1; } *result = asyncBytes; asyncBytes = -1; return 0; }
+int sceIoWaitAsync(SceUID, SceInt64* result) { assert(asyncBytes >= 0); *result = asyncBytes; asyncBytes = -1; ++asyncWaits; return 0; }
 int sceIoClose(SceUID) { return 0; }
 void DCFlushRange(void*, u32) { ++channelFlushes; }
 void DCFlushRangeNoSync(void*, u32) { ++channelFlushes; }
@@ -36,13 +43,36 @@ int main()
 	assert(meWriteBytes == 400 * stateBytes && cpuReadBytes == 400 * stateBytes);
 
 	// Refill preserves unconsumed bytes and republishes input exactly once.
-	sFile = 3; sStream.available = 12; sStream.cursor = 8; sStream.remainingBytes = 64;
+	sFile = 3; sStream.available = 12; sStream.cursor = 8; sStream.remainingBytes = sUnreadBytes = 64;
 	memset(sStream.input + 8, 0x33, 4);
 	u32 oldGeneration = sStream.inputGeneration;
+	asyncDelay = 3;
+	audioStreamUpdate();
+	assert(sReadPending && sStream.inputGeneration == oldGeneration); // Nothing arrived yet.
 	audioStreamUpdate();
 	assert(sStream.inputGeneration != oldGeneration);
 	assert(sStream.available == 68 && sStream.cursor == 0 && sStream.remainingBytes == 0);
-	for (u32 i = 0; i < 68; ++i) assert(sStream.input[i] == (i < 4 ? 0x33 : 0x5a));
+	for (u32 i = 0; i < 68; ++i) assert(sStream.input[i] == (i < 4 ? 0x33 : u8((i - 4) * 7)));
+	{
+		// A long stream delivers every byte in order, and only waits when the
+		// decoder is about to run dry.
+		const u32 total = 100000;
+		sFile = 3; sStream.finished = false; sStream.available = sStream.cursor = 0;
+		sStream.remainingBytes = sUnreadBytes = total; storagePosition = 0; asyncDelay = 5; asyncWaits = 0;
+		sReadAheadCursor = sReadAheadBytes = 0;
+		u32 seen = 0;
+		for (u32 tick = 0; tick < 20000 && seen < total; ++tick) {
+			audioStreamUpdate();
+			u32 take = sStream.available - sStream.cursor; if (take > 90) take = 90;
+			for (u32 i = 0; i < take; ++i) assert(sStream.input[sStream.cursor + i] == u8((seen + i) * 7));
+			sStream.cursor += take; seen += take;
+		}
+		assert(seen == total && !sStream.remainingBytes && !sUnreadBytes && asyncWaits <= 1);
+		// Closing with a read in flight must finish it first.
+		sStream.finished = false; sStream.remainingBytes = sUnreadBytes = 50000; audioStreamUpdate();
+		assert(sReadPending); StreamSyncStopAudio(0); assert(!sReadPending && asyncBytes < 0 && sFile < 0);
+		sFile = 3; sStream.available = 68; sStream.cursor = 0; streamInputChanged();
+	}
 	resetCounts();
 	audioStreamCpuPublish(); audioStreamMeAcquire();
 	assert(cpuWriteBytes == sizeof(sStream) && meReadBytes == sizeof(sStream));

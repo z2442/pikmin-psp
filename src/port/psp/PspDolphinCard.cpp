@@ -19,12 +19,19 @@ Card sCards[2];
 char sCardRoot[512];
 char sCardDevice[16];
 OSMutex sMutex;
+// The main loop probes both cards every frame. Checking the folders each time
+// kept the Memory Stick permanently busy, so remember the last answer.
+struct Probe { s32 code; OSTime time; bool known; };
+Probe sProbes[2];
 struct Lock { Lock() { OSLockMutex(&sMutex); } ~Lock() { OSUnlockMutex(&sMutex); } };
 
 bool validChannel(s32 channel) { return channel >= 0 && channel < 2; }
 s32 result(s32 channel, s32 code)
 {
-	if (validChannel(channel)) sCards[channel].result = code;
+	if (validChannel(channel)) {
+		sCards[channel].result = code;
+		if (code == CARD_RESULT_IOERROR) sProbes[channel].known = false;
+	}
 	return code;
 }
 s32 ioResult(s32 code)
@@ -374,9 +381,22 @@ void CARDInit(void)
 	OSInitMutex(&sMutex);
 	sCardRoot[0] = sCardDevice[0] = 0;
 	memset(sCards, 0, sizeof(sCards));
+	memset(sProbes, 0, sizeof(sProbes));
 	for (auto& card : sCards) card.result = CARD_RESULT_NOCARD;
 }
-BOOL CARDProbe(s32 channel) { Lock lock; return ensureCard(channel) == CARD_RESULT_READY; }
+BOOL CARDProbe(s32 channel)
+{
+	Lock lock;
+	if (!validChannel(channel)) return FALSE;
+	Probe& probe = sProbes[channel];
+	const OSTime now = OSGetTime();
+	// The folders cannot disappear while the game runs from the same device.
+	// Retry a failure only occasionally.
+	if (!probe.known || (probe.code != CARD_RESULT_READY && OSTicksToMilliseconds(now - probe.time) > 2000)) {
+		probe.code = ensureCard(channel); probe.time = now; probe.known = true;
+	}
+	return probe.code == CARD_RESULT_READY;
+}
 s32 CARDProbeEx(s32 channel, s32* memSize, s32* sectorSize)
 {
 	Lock lock; s32 code = ensureCard(channel);

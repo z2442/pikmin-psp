@@ -28,6 +28,11 @@ u32 sStreamInputGeneration;
 bool sStreamInputDirty;
 struct alignas(64) MeStreamState { u32 inputGeneration; } sMeStreamState;
 SceUID sFile = -1;
+// Filled in the background: the audio thread holds the audio lock, which the
+// game also needs, so it must not wait for storage. Aligned for direct DMA.
+alignas(64) u8 sReadAhead[16384];
+u32 sReadAheadCursor, sReadAheadBytes, sUnreadBytes;
+bool sReadPending;
 StreamCallback sCallback;
 
 void cacheRange(uintptr_t& start, u32& size)
@@ -57,6 +62,8 @@ void closeStream()
 {
 	sStream.playing = sStream.ready = false;
 	sStream.finished = true;
+	if (sReadPending) { SceInt64 read; sceIoWaitAsync(sFile, &read); sReadPending = false; }
+	sReadAheadCursor = sReadAheadBytes = sUnreadBytes = 0;
 	if (sFile >= 0) sceIoClose(sFile);
 	sFile = -1;
 	if (sCallback) sCallback(sStream.id, -1);
@@ -136,17 +143,31 @@ void audioStreamUpdate()
 	if (sFile < 0) return;
 	if (sCallback && sCallback(sStream.id, 1) < 0) { closeStream(); return; }
 	u32 available = sStream.available - sStream.cursor;
-	if (available >= 4096 || !sStream.remainingBytes) return;
+	if (sReadPending) {
+		SceInt64 read = 0;
+		int state = available < 512 ? sceIoWaitAsync(sFile, &read) : sceIoPollAsync(sFile, &read);
+		if (state != 1) {
+			sReadPending = false;
+			if (state < 0 || read <= 0) { printf("[audio] Stream read failed\n"); closeStream(); return; }
+			sReadAheadCursor = 0; sReadAheadBytes = u32(read); sUnreadBytes -= u32(read);
+		}
+	}
+	if (!sReadPending && sReadAheadCursor == sReadAheadBytes && sUnreadBytes) {
+		u32 bytes = sUnreadBytes < sizeof(sReadAhead) ? sUnreadBytes : sizeof(sReadAhead);
+		if (sceIoReadAsync(sFile, sReadAhead, bytes) < 0) { printf("[audio] Stream read failed\n"); closeStream(); return; }
+		sReadPending = true;
+	}
+	if (available >= 4096 || !sStream.remainingBytes || sReadPending || sReadAheadCursor == sReadAheadBytes) return;
 	memmove(sStream.input, sStream.input + sStream.cursor, available);
 	streamInputChanged();
 	sStream.cursor = 0;
 	sStream.available = available;
 	u32 bytes = sizeof(sStream.input) - available;
-	if (bytes > sStream.remainingBytes) bytes = sStream.remainingBytes;
-	int read = sceIoRead(sFile, sStream.input + available, bytes);
-	if (read <= 0) { printf("[audio] Stream read failed\n"); closeStream(); return; }
-	sStream.available += read;
-	sStream.remainingBytes -= read;
+	if (bytes > sReadAheadBytes - sReadAheadCursor) bytes = sReadAheadBytes - sReadAheadCursor;
+	memcpy(sStream.input + available, sReadAhead + sReadAheadCursor, bytes);
+	sReadAheadCursor += bytes;
+	sStream.available += bytes;
+	sStream.remainingBytes -= bytes;
 }
 
 void audioStreamMix(s16* output, u32 frames)
@@ -196,6 +217,15 @@ BOOL StreamAudio_Start(u32, int id, const char* name, BOOL, BOOL, StreamHeader_*
 	    sStream.format < 2 || sStream.format > 5 || size < 32 || sStream.remainingBytes > u32(size - 32)) {
 		printf("[audio] Invalid stream header %s\n", name); closeStream(); return FALSE;
 	}
+	// Load the start now; its length also aligns later reads to whole sectors.
+	sUnreadBytes = sStream.remainingBytes;
+	u32 first = sizeof(sReadAhead) - sizeof(header);
+	if (first > sUnreadBytes) first = sUnreadBytes;
+	int loaded = first ? sceIoRead(sFile, sReadAhead, first) : 0;
+	if (loaded < 0 || (first && !loaded)) {
+		printf("[audio] Stream read failed %s\n", name); closeStream(); return FALSE;
+	}
+	sReadAheadBytes = loaded; sUnreadBytes -= loaded;
 	sStream.decodedPosition = 16;
 	sStream.volume[0] = sStream.volume[1] = 0x7fff;
 	sStream.mixLevel[0] = sStream.mixLevel[1] = 0x7fff;

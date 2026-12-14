@@ -180,7 +180,11 @@ after warmup it now rebuilds zero and reuses all 12 lists. This verifies convers
 reuse, not an on-device FPS gain. Repeat the same gameplay route on PSP and compare
 `main_cpu_ms`, `mesh_ms`, `decoded_vertices`, and the miss counters.
 
-The normal build also writes `performance.log` beside the EBOOT every 120
+Regular builds write no logs: each append stalls on the Memory Stick. The dev
+(`psp-game-dev`) and gprof builds keep `performance.log` and `audio.log`; add
+`PSP_ENABLE_LOGS=1` to any build to turn both on.
+
+With logs enabled, the game writes `performance.log` beside the EBOOT every 120
 presented frames. It reports average FPS, frame time, final GPU wait, display-list
 split wait, framebuffer-copy time (including its GPU wait), and draw/vertex/copy
 counts. Each launch starts a new log at the first report. Use this log from the
@@ -368,7 +372,7 @@ must first be extracted by a GameCube-disc tool that supports RVZ; an RVZ file
 cannot be used directly by the PSP runtime.
 Include `data/dataDir/MovieData` with its original `.h4m` files for movie playback.
 
-The game EBOOT writes `audio.log` beside itself with ME startup, sequence-load,
+With logs enabled, the game EBOOT writes `audio.log` beside itself with ME startup, sequence-load,
 voice, PCM, movie start/end/errors, and PSP output milestones. This file is only updated when a new
 milestone is reached, so it does not add continuous Memory Stick traffic.
 
