@@ -163,7 +163,10 @@ bool meshHasNormals()
 	return normal.source != GX_NONE && normal.array && normal.componentType == GX_F32;
 }
 
-bool meshVertexColours() { return sState.attributes[GX_VA_CLR0].source != GX_NONE && !materialColourOverride(); }
+bool meshVertexColours() { return sState.attributes[GX_VA_CLR0].source != GX_NONE && sState.vertexMaterial && (litMaterial() || !materialColourOverride()); }
+
+// Lit meshes keep authored colours; the GE applies the tint.
+bool meshTint() { return !litMaterial() && prepareMaterialTint(); }
 
 // Colour of a mesh without per-vertex colours; a GE register, never baked.
 u32 meshUniformColour()
@@ -252,12 +255,12 @@ MeshTexGen meshTexGen(u32 mask, u32 rigidMatrix, bool selectorsFollowBones, u32 
 // must use the same order as their base pass to match its depth exactly.
 bool meshOrdered() { return sState.materialPass ? sState.overlayOrdered : (sState.raster.enables & (1U << GU_BLEND)) != 0; }
 
-bool meshNeedsNormals(MeshTexGen mode) { return mode == MeshUvNormal || (sState.lightingActive && meshHasNormals()); }
+bool meshNeedsNormals(MeshTexGen mode) { return mode == MeshUvNormal || litMaterial(); }
 
 u32 meshState(MeshTexGen mode)
 {
 	const bool colours = meshVertexColours();
-	const bool tinted = colours && prepareMaterialTint();
+	const bool tinted = colours && meshTint();
 	const bool usesUv = mode == MeshUvRaw ? sState.textureEnabled : mode == MeshUvMatrix || mode == MeshUvCpu;
 	return mode | (usesUv ? meshUvAttribute() - GX_VA_TEX0 : 0) << 3 | (meshNormalAttribute() == GX_VA_NBT) << 6
 	    | meshNeedsNormals(mode) << 7 | colours << 8 | tinted << 9 | (tinted ? u32(sState.tevColourScale) & 3 : 0) << 10
@@ -491,8 +494,8 @@ u32 decodeMeshVertices(const u8* input, const u8* end, const MeshLayout& layout,
 	const PspGxAttribute& uv = sState.attributes[uvAttr];
 	const PspGxAttribute& normal = sState.attributes[normalAttr];
 	const bool hasUv = layout.offset[uvAttr] >= 0 && uv.array, hasNormals = layout.offset[normalAttr] >= 0 && meshHasNormals();
-	const bool hasColours = layout.offset[GX_VA_CLR0] >= 0 && col.array && !materialColourOverride();
-	const bool tinted = hasColours && prepareMaterialTint();
+	const bool hasColours = layout.offset[GX_VA_CLR0] >= 0 && col.array && meshVertexColours();
+	const bool tinted = hasColours && meshTint();
 	u32 count = 0;
 	beginMeshVertexWeld();
 	while (input < end) {
@@ -837,13 +840,15 @@ bool drawCachedMesh(MeshCacheEntry& entry, MeshTexGen mode, Mtx& matrix)
 	if (mode == MeshUvCpu && !(vertices = refreshMeshUvs(entry))) return false;
 	entry.gpuEpoch = sMeshCacheEpoch;
 	loadMeshMatrices(entry);
-	if (!entry.format.colour) setGuMaterialColour(meshUniformColour());
+	const LitProgram* lit = litMaterial();
+	if (lit) applyLitMaterial(*lit, entry.format.colour);
+	else if (!entry.format.colour) setGuMaterialColour(meshUniformColour());
 	int projection = -1;
 	if (mode != MeshUvRaw && mode != MeshUvCpu) {
 		projection = mode == MeshUvMatrix ? GU_UV : mode == MeshUvPosition ? GU_POSITION : GU_NORMAL;
 		if (mode == MeshUvNormal) for (u32 row = 0; row < 2; ++row) for (u32 column = 0; column < 3; ++column) matrix[row][column] *= entry.normalScale;
 	}
-	prepareSubmission(projection, matrix);
+	prepareSubmission(projection, matrix, lit);
 
 	const u32 format = 0x12000000 | entry.format.guFormat();
 	u32 submitted = 0;

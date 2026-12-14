@@ -23,6 +23,7 @@ struct PspGxTexture {
 	u16 storageWidth, storageHeight;
 	GXTexFmt format;
 	u8 nativeFormat, levels;
+	u32 low; // Colour that replaces black texels, for lit materials.
 	bool mirrorS, mirrorT;
 	u8* pixels;
 	u32 byteCount;
@@ -505,6 +506,45 @@ u32 chooseNativeFormat(const void* source, u32 width, u32 height, GXTexFmt forma
 	return width * height <= kTrueColourTexels ? GU_PSM_8888 : GU_PSM_4444;
 }
 
+// texel' = low + (1 - low) * texel, on every stored level.
+void raiseTextureBlack(PspGxTexture& texture)
+{
+	u8 table[3][256];
+	for (u32 c = 0; c < 3; ++c) {
+		const u32 low = (texture.low >> (c * 8)) & 255;
+		for (u32 i = 0; i < 256; ++i) table[c][i] = low + ((255 - low) * i + 127) / 255;
+	}
+	if (texture.nativeFormat == GU_PSM_8888) {
+		u32* texels = reinterpret_cast<u32*>(texture.pixels);
+		for (u32 i = 0; i < texture.byteCount / 4; ++i) {
+			const u32 c = texels[i];
+			texels[i] = (c & 0xff000000) | table[0][c & 255] | table[1][(c >> 8) & 255] << 8 | table[2][(c >> 16) & 255] << 16;
+		}
+	} else if (texture.nativeFormat == GU_PSM_4444) {
+		u16* texels = reinterpret_cast<u16*>(texture.pixels);
+		for (u32 i = 0; i < texture.byteCount / 2; ++i) {
+			const u32 c = texels[i];
+			texels[i] = (c & 0xf000) | table[0][(c & 15) * 17] / 17 | table[1][((c >> 4) & 15) * 17] / 17 << 4 | table[2][((c >> 8) & 15) * 17] / 17 << 8;
+		}
+	} else for (u32 i = 0; i < texture.byteCount; i += 8) {
+		u8* block = texture.pixels + i;
+		u32 ends[2], raised[2];
+		for (u32 j = 0; j < 2; ++j) {
+			ends[j] = block[4 + j * 2] | block[5 + j * 2] << 8;
+			raised[j] = (table[0][expand5(ends[j] >> 11)] >> 3) << 11 | (table[1][((ends[j] >> 5) & 63) * 255 / 63] >> 2) << 5 | table[2][expand5(ends[j] & 31)] >> 3;
+		}
+		// The order of the endpoints selects the block's palette mode.
+		const bool opaque = ends[0] > ends[1];
+		if (raised[0] == raised[1]) {
+			if (opaque) memset(block, 0, 4);
+		} else if ((raised[0] > raised[1]) != opaque) {
+			const u32 swap = raised[0]; raised[0] = raised[1]; raised[1] = swap;
+			for (u32 row = 0; row < 4; ++row) block[row] ^= opaque ? 0x55 : 0x55 & ~(block[row] >> 1);
+		}
+		for (u32 j = 0; j < 2; ++j) { block[4 + j * 2] = raised[j]; block[5 + j * 2] = raised[j] >> 8; }
+	}
+}
+
 // Convert the source into this texture's existing storage.
 bool fillTexture(PspGxTexture& texture)
 {
@@ -527,17 +567,19 @@ bool fillTexture(PspGxTexture& texture)
 		fillLinearTexture(texture, stepX, stepY, scratch, stride);
 		sTimings.textureDecodedPixels += (u32)texture.sourceWidth * texture.sourceHeight;
 	}
+	if (texture.low) raiseTextureBlack(texture);
 	sceKernelDcacheWritebackRange(texture.pixels, texture.byteCount);
 	return true;
 }
 
-PspGxTexture* convertTexture(const void* source, u16 width, u16 height, GXTexFmt format, bool mirrorS = false, bool mirrorT = false)
+PspGxTexture* convertTexture(const void* source, u16 width, u16 height, GXTexFmt format, bool mirrorS = false, bool mirrorT = false,
+                              u32 low = 0)
 {
 	if (!source || !width || !height) return nullptr;
 	mirrorS = mirrorS && !(width & (width - 1)); mirrorT = mirrorT && !(height & (height - 1));
 	const auto matches = [&](const PspGxTexture& texture) {
 		return texture.source == source && texture.pixels && texture.sourceWidth == width && texture.sourceHeight == height
-		    && texture.format == format && texture.mirrorS == mirrorS && texture.mirrorT == mirrorT;
+		    && texture.format == format && texture.mirrorS == mirrorS && texture.mirrorT == mirrorT && texture.low == low;
 	};
 	const u32 address = reinterpret_cast<uintptr_t>(source) >> 5;
 	u8& guess = sTextureLookup[(address ^ (address >> 8) ^ (address >> 16)) & 255];
@@ -551,12 +593,28 @@ PspGxTexture* convertTexture(const void* source, u16 width, u16 height, GXTexFmt
 		return &sTextureCache[i];
 	}
 
+	if (low) {
+		// Animated constants must not fill the cache: settle for the closest
+		// of the copies that already exist.
+		PspGxTexture* closest = nullptr;
+		u32 copies = 0, distance = ~0U;
+		for (PspGxTexture& texture : sTextureCache) {
+			if (!texture.pixels || texture.source != source || !texture.low || texture.mirrorS != mirrorS || texture.mirrorT != mirrorT) continue;
+			++copies;
+			u32 difference = 0;
+			for (u32 c = 0; c < 24; c += 8) difference += abs(s32((texture.low >> c) & 255) - s32((low >> c) & 255));
+			if (difference < distance) { distance = difference; closest = &texture; }
+		}
+		if (copies >= 4 && closest) { closest->lastUse = ++sTextureUseCounter; return closest; }
+	}
 	++sTimings.textureMisses;
 	PspGxTexture next;
 	memset(&next, 0, sizeof(next));
 	next.source = source; next.sourceWidth = width; next.sourceHeight = height; next.format = format;
 	next.mirrorS = mirrorS; next.mirrorT = mirrorT;
+	next.low = low;
 	next.nativeFormat = chooseNativeFormat(source, width, height, format);
+	if (low && next.nativeFormat != GU_PSM_DXT1) next.nativeFormat = width * height <= kTrueColourTexels ? GU_PSM_8888 : GU_PSM_4444;
 	const u32 stepX = textureReduction(width, mirrorS), stepY = textureReduction(height, mirrorT);
 	next.activeWidth = (width + stepX - 1) / stepX; next.activeHeight = (height + stepY - 1) / stepY;
 	next.storageWidth = nextPowerOfTwo(next.activeWidth * (mirrorS ? 2 : 1));

@@ -15,7 +15,7 @@ struct TevRamp {
 	u32 low, high; // ABGR at texel 0 and 255; low's alpha scales the result.
 };
 TevRamp sTevRamp;
-bool sTevRampDirty = true;
+bool sTevRampDirty = true, sTevLitDirty = true;
 
 u8 konstChannel(u32 selector, u32 channel)
 {
@@ -25,17 +25,17 @@ u8 konstChannel(u32 selector, u32 channel)
 	return 255;
 }
 
-s32 tevChannel(const TevRegister* registers, const u8* arguments, u32 op, u32 bias, u32 scale, u32 channel, s32 texel, u32 konstSelector)
+s32 tevChannel(const TevRegister* registers, const u8* arguments, u32 op, u32 bias, u32 scale, u32 channel, s32 texel, const s32* raster, u32 konstSelector)
 {
 	s32 input[4];
 	for (u32 i = 0; i < 4; ++i) {
 		const u32 argument = arguments[i];
 		if (channel < 3) {
 			if (argument < 8) input[i] = registers[argument / 2].channel[argument & 1 ? 3 : channel];
-			else input[i] = argument < 10 ? texel : argument < 12 || argument == 12 ? 255 : argument == 13 ? 128
+			else input[i] = argument == 8 ? texel : argument == 10 ? raster[channel] : argument == 11 ? raster[3] : argument < 13 ? 255 : argument == 13 ? 128
 			    : argument == 14 ? konstChannel(konstSelector, channel) : 0;
 		} else {
-			input[i] = argument < 4 ? registers[argument].channel[3] : argument == 4 ? texel : argument == 5 ? 255
+			input[i] = argument < 4 ? registers[argument].channel[3] : argument == 4 ? texel : argument == 5 ? raster[3]
 			    : argument == 6 ? konstChannel(konstSelector, 3) : 0;
 		}
 	}
@@ -66,6 +66,7 @@ void updateTevRamp()
 		}
 	}
 	if (!textured) return;
+	static const s32 raster[4] = {255, 255, 255, 255}; // Only its alpha is read.
 	s32 result[3][4];
 	for (u32 step = 0; step < 3; ++step) {
 		const s32 texel = step == 2 ? 255 : step * 128;
@@ -75,8 +76,8 @@ void updateTevRamp()
 			const MaterialStage& stage = sState.stages[i];
 			s32 output[4];
 			for (u32 channel = 0; channel < 3; ++channel)
-				output[channel] = tevChannel(registers, stage.colour, stage.op, stage.bias, stage.scale, channel, texel, sState.konstColourSelectors[i]);
-			output[3] = tevChannel(registers, stage.alpha, stage.alphaOp, stage.alphaBias, stage.alphaScale, 3, texel, sState.konstAlphaSelectors[i]);
+				output[channel] = tevChannel(registers, stage.colour, stage.op, stage.bias, stage.scale, channel, texel, raster, sState.konstColourSelectors[i]);
+			output[3] = tevChannel(registers, stage.alpha, stage.alphaOp, stage.alphaBias, stage.alphaScale, 3, texel, raster, sState.konstAlphaSelectors[i]);
 			for (u32 channel = 0; channel < 3; ++channel) registers[stage.output & 3].channel[channel] = output[channel];
 			registers[stage.alphaOutput & 3].channel[3] = output[3];
 		}

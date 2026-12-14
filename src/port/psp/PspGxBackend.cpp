@@ -31,7 +31,7 @@ extern "C" int ge_list_executed[];
 // 1: hold GE submission until present, so CPU and GE never share the bus.
 // 2: drop primitives while keeping all CPU work. 4: silence the audio thread.
 // 8: scissor to 8x8 pixels (GE vertex cost only). 16: untextured (no texel fetch).
-// 32: no combiner ramps.
+// 32: no combiner ramps. 64: no GE lighting.
 extern "C" { __attribute__((used)) volatile u32 gPspRemoteFlags; }
 #define REMOTE_FLAG(bit) (gPspRemoteFlags & (bit))
 #else
@@ -66,6 +66,7 @@ struct GuRasterState {
 	Mtx textureGenerationMatrix;
 	u32 materialColour[1];
 	u32 texture[4], clut[1];
+	u32 lights[3], lightMaterial[3], lightAmbient[1], lightModel[1];
 };
 
 struct MaterialStage {
@@ -111,7 +112,11 @@ struct PspGxState {
 	u32 materialPassColour;
 	bool normalTextureByPosition;
 	bool overlayOrdered;
-	bool lightingActive;
+	// Colour channel 0, its lights and the GE-independent light registers.
+	bool diffuseEnabled, vertexMaterial;
+	u8 diffuseLights, diffuseFunction;
+	u32 ambientColour, lightRevision;
+	GXLightObjPriv lights[7];
 	bool viewPlanesValid;
 	f32 viewPlanes[5][4];
 	bool specularEnabled, specularLightLoaded;
@@ -960,18 +965,25 @@ bool hardwareNormalTexGen(bool skinned, u32 rigidMatrix)
 	    && affineTextureGenerator(normalTextureSelector(rigidMatrix));
 }
 
+#include "PspGxLighting.inl"
+
 // Select texture state shared by every kind of draw. textureProjection is the
 // GU_TEXTURE_MATRIX source, or negative when vertices carry final UVs.
-void prepareSubmission(int textureProjection, const Mtx textureMatrix)
+void prepareSubmission(int textureProjection, const Mtx textureMatrix, const LitProgram* lit = nullptr)
 {
 	++sDebugDrawCalls;
 	if (sState.textureEnabled) ++sDebugTexturedDrawCalls;
 	if (sState.textureEnabled && sBoundTexture) sBoundTexture->gpuEpoch = sMeshCacheEpoch;
-	setGuEnabled(GU_TEXTURE_2D, sState.textureEnabled && !REMOTE_FLAG(16));
+	if (!lit) setGuEnabled(GU_LIGHTING, false);
+	if (!sState.materialPass) bindLitTexture(lit);
+	setGuEnabled(GU_TEXTURE_2D, sState.textureEnabled && (!lit || lit->textured || lit->textureAlpha) && !REMOTE_FLAG(16));
 	setGuTextureMapping(textureProjection >= 0 ? GU_TEXTURE_MATRIX : GU_TEXTURE_COORDS,
 	                    textureProjection >= 0 ? textureProjection : GU_POSITION);
 	if (textureProjection >= 0) setGuTextureGenerationMatrix(textureMatrix);
-	if (sState.textureEnabled) {
+	if (lit) {
+		setGuTextureFunction(lit->blend ? GU_TFX_BLEND : GU_TFX_MODULATE, lit->textureAlpha ? GU_TCC_RGBA : GU_TCC_RGB);
+		if (lit->blend) setGuTextureEnvironment(lit->environment);
+	} else if (sState.textureEnabled) {
 		const bool palette = !sState.materialPass && paletteMaterial();
 		const bool ramp = !palette && rampMaterial();
 		const bool opaqueTexels = palette || (ramp && !sTevRamp.textureAlpha)
@@ -1422,9 +1434,11 @@ GXFifoObj* GXInit(void*, u32)
 	snapshotPerformanceCounters();
 	sTimings.start = sceKernelGetSystemTimeLow();
 	memset(&sState, 0, sizeof(sState));
-	sTevRampDirty = true;
+	sTevRampDirty = sTevLitDirty = true;
 	sMeshTimingSequence = 0;
 	sState.currentColour = 0xffffffff;
+	sState.vertexMaterial = true;
+	sState.ambientColour = 0x00ffffff;
 	sState.specularMaterial = (GXColor){255,255,255,255};
 	sBoundTexture = nullptr;
 	sState.clearColour = 0xff000000;
@@ -1756,7 +1770,7 @@ void GXSetTexCoordGen2(GXTexCoordID id, GXTexGenType type, GXTexGenSrc source, u
 	if ((u32)id < 8) sState.texGens[id] = {type, source, matrix};
 	if (id == GX_TEXCOORD0) { sState.texSource = source; sState.texType = type; sState.texMatrix = matrix; }
 }
-void GXSetNumTevStages(u8 count) { sState.tevStageCount = count; sTevRampDirty = true; }
+void GXSetNumTevStages(u8 count) { sState.tevStageCount = count; sTevRampDirty = sTevLitDirty = true; }
 void GXSetTevOp(GXTevStageID stage, GXTevMode mode)
 {
 	// The convenience API must replace stale combiner recipes as well.
@@ -1789,7 +1803,7 @@ void GXSetTevOp(GXTevStageID stage, GXTevMode mode)
 }
 void GXSetTevColorIn(GXTevStageID stage, GXTevColorArg a, GXTevColorArg b, GXTevColorArg c, GXTevColorArg d)
 {
-	sTevRampDirty = true;
+	sTevRampDirty = sTevLitDirty = true;
 	if ((u32)stage < 16) { auto& info = sState.stages[stage]; info.colour[0]=a; info.colour[1]=b; info.colour[2]=c; info.colour[3]=d; }
 	if (stage == GX_TEVSTAGE0) {
 		sState.multiplyTevColour0 = a == GX_CC_ZERO && d == GX_CC_ZERO
@@ -1806,7 +1820,7 @@ void GXSetTevAlphaIn(GXTevStageID stage, GXTevAlphaArg a, GXTevAlphaArg b, GXTev
 	// the RGB TEV presets), preserving the particle's animated alpha.
 	if (stage == GX_TEVSTAGE0)
 		sState.particleColourEnabled = a == GX_CA_ZERO && b == GX_CA_TEXA && c == GX_CA_A0 && d == GX_CA_ZERO;
-	sTevRampDirty = true;
+	sTevRampDirty = sTevLitDirty = true;
 	if ((u32)stage < 16) {
 		auto& info = sState.stages[stage]; info.alpha[0]=a; info.alpha[1]=b; info.alpha[2]=c; info.alpha[3]=d;
 		u16 mask = 1U << stage;
@@ -1816,13 +1830,13 @@ void GXSetTevAlphaIn(GXTevStageID stage, GXTevAlphaArg a, GXTevAlphaArg b, GXTev
 }
 void GXSetTevColorOp(GXTevStageID stage, GXTevOp op, GXTevBias bias, GXTevScale scale, GXBool, GXTevRegID output)
 {
-	sTevRampDirty = true;
+	sTevRampDirty = sTevLitDirty = true;
 	if ((u32)stage < 16) { auto& info = sState.stages[stage]; info.op=op; info.bias=bias; info.scale=scale; info.output=output; }
 	if (stage == GX_TEVSTAGE0) { sState.tevColourOp = op; sState.tevColourBias = bias; sState.tevColourScale = scale; }
 }
 void GXSetTevAlphaOp(GXTevStageID stage, GXTevOp op, GXTevBias bias, GXTevScale scale, GXBool, GXTevRegID out)
 {
-	sTevRampDirty = true;
+	sTevRampDirty = sTevLitDirty = true;
 	if ((u32)stage < 16) { auto& info = sState.stages[stage]; info.alphaOp=op; info.alphaBias=bias; info.alphaScale=scale; info.alphaOutput=out; }
 	if (stage == GX_TEVSTAGE3) sState.paletteFinalAlphaOp = op == GX_TEV_ADD && bias == GX_TB_ZERO
 	    && scale == GX_CS_SCALE_1 && out == GX_TEVPREV;
@@ -1833,7 +1847,7 @@ void setTevRegister(GXTevRegID reg, s16 r, s16 g, s16 b, s16 a)
 	const TevRegister value = {{r, g, b, a}};
 	if (!memcmp(&sState.tevRegisters[reg], &value, sizeof(value))) return;
 	sState.tevRegisters[reg] = value;
-	sTevRampDirty = true;
+	sTevRampDirty = sTevLitDirty = true;
 }
 void GXSetTevColor(GXTevRegID reg, GXColor colour)
 {
@@ -1850,13 +1864,13 @@ void GXSetTevColorS10(GXTevRegID reg, GXColorS10 colour)
 	setTevRegister(reg, colour.r, colour.g, colour.b, colour.a);
 	if (reg == GX_TEVREG0) sState.tevColour0 = colour;
 }
-void GXSetTevKColor(GXTevKColorID id, GXColor colour) { if ((u32)id < 4) sState.konstColours[id] = colour; sTevRampDirty = true; }
-void GXSetTevKColorSel(GXTevStageID stage, GXTevKColorSel selector) { if ((u32)stage < 16) sState.konstColourSelectors[stage] = selector; sTevRampDirty = true; }
-void GXSetTevKAlphaSel(GXTevStageID stage, GXTevKAlphaSel selector) { if ((u32)stage < 16) sState.konstAlphaSelectors[stage] = selector; sTevRampDirty = true; }
+void GXSetTevKColor(GXTevKColorID id, GXColor colour) { if ((u32)id < 4) sState.konstColours[id] = colour; sTevRampDirty = sTevLitDirty = true; }
+void GXSetTevKColorSel(GXTevStageID stage, GXTevKColorSel selector) { if ((u32)stage < 16) sState.konstColourSelectors[stage] = selector; sTevRampDirty = sTevLitDirty = true; }
+void GXSetTevKAlphaSel(GXTevStageID stage, GXTevKAlphaSel selector) { if ((u32)stage < 16) sState.konstAlphaSelectors[stage] = selector; sTevRampDirty = sTevLitDirty = true; }
 void GXSetTevSwapMode(GXTevStageID, GXTevSwapSel, GXTevSwapSel) { }
 void GXSetTevSwapModeTable(GXTevSwapSel, GXTevColorChan, GXTevColorChan, GXTevColorChan, GXTevColorChan) { }
 void GXSetTevOrder(GXTevStageID stage, GXTexCoordID coord, GXTexMapID map, GXChannelID channel) {
-	sTevRampDirty = true;
+	sTevRampDirty = sTevLitDirty = true;
 	if ((u32)stage < 16) { auto& info=sState.stages[stage]; info.texCoord=coord; info.texMap=map; info.channel=channel; info.ordered=true; }
 }
 
@@ -1942,16 +1956,29 @@ void GXInitLightColor(GXLightObj* object, GXColor colour)
 	if (object) reinterpret_cast<GXLightObjPriv*>(object)->color = colour;
 }
 void GXLoadLightObjImm(GXLightObj* object, GXLightID id) {
-	if (object && (u32(id)&GX_LIGHT7)) { sState.specularLight=*reinterpret_cast<GXLightObjPriv*>(object); sState.specularLightLoaded=true; }
+	if (!object) return;
+	const GXLightObjPriv& light = *reinterpret_cast<GXLightObjPriv*>(object);
+	if (u32(id)&GX_LIGHT7) sState.specularLightLoaded = true;
+	for (u32 i = 0; i < 8; ++i) if (u32(id) & (1U << i)) {
+		GXLightObjPriv& slot = i == 7 ? sState.specularLight : sState.lights[i];
+		if (!memcmp(&slot, &light, sizeof(slot))) continue;
+		slot = light;
+		++sState.lightRevision;
+	}
 }
-void GXSetChanAmbColor(GXChannelID, GXColor colour) { sceGuAmbient(GU_RGBA(colour.r, colour.g, colour.b, colour.a)); }
+void GXSetChanAmbColor(GXChannelID channel, GXColor colour) {
+	if (channel==GX_COLOR0 || channel==GX_COLOR0A0) sState.ambientColour=GU_RGBA(colour.r, colour.g, colour.b, 0);
+}
 void GXSetChanMatColor(GXChannelID channel, GXColor colour) {
 	if (channel==GX_COLOR1 || channel==GX_COLOR1A1) sState.specularMaterial=colour;
 	else if (channel==GX_ALPHA1) sState.specularMaterial.a=colour.a;
 	else sState.currentColour=GU_RGBA(colour.r,colour.g,colour.b,colour.a);
 }
 void GXSetNumChans(u8) { }
-void GXSetChanCtrl(GXChannelID channel, GXBool enabled, GXColorSrc, GXColorSrc, u32 lights, GXDiffuseFn, GXAttnFn attenuation) {
+void GXSetChanCtrl(GXChannelID channel, GXBool enabled, GXColorSrc, GXColorSrc material, u32 lights, GXDiffuseFn diffuse, GXAttnFn attenuation) {
+	if (channel==GX_COLOR0 || channel==GX_COLOR0A0) {
+		sState.diffuseEnabled=enabled; sState.diffuseLights=lights&127; sState.diffuseFunction=diffuse; sState.vertexMaterial=material==GX_SRC_VTX;
+	} else if (channel==GX_ALPHA0 && material==GX_SRC_VTX) sState.vertexMaterial=true; // Colours carry the alpha.
 	if (channel==GX_COLOR1 || channel==GX_COLOR1A1) sState.specularEnabled=enabled && (lights&GX_LIGHT7) && attenuation==GX_AF_SPEC;
 }
 
@@ -2016,10 +2043,16 @@ void GXCallDisplayList(void* displayList, u32 byteCount)
 	bool extraPass = false;
 	for (u32 i = 1; i < MIN(sState.tevStageCount, 16); ++i)
 		if (secondaryTexturePass(sState.stages[i]) || specularStage(sState.stages[i])) extraPass = true;
+	if (extraPass && litMaterial()) {
+		// The program already covers specular light and the first sampler.
+		extraPass = false;
+		for (u32 i = 1; i < MIN(sState.tevStageCount, 16); ++i) extraPass = extraPass || litOverlay(sState.stages[i]);
+	}
 	if (!extraPass || rampMaterial()) { drawMaterialList(displayList, byteCount); return; }
 
 	// Like the OOT PSP two-texture path, each pass has its own UV/color
 	// stream. Persistent geometry remains immutable while the GE consumes it.
+	const bool lit = litMaterial();
 	const PspGxState saved = sState;
 	drawMaterialList(displayList, byteCount);
 	const GuRasterState baseRaster = sState.raster;
@@ -2028,8 +2061,8 @@ void GXCallDisplayList(void* displayList, u32 byteCount)
 	for (u32 i = 1; i < MIN(saved.tevStageCount, 16); ++i) {
 		const auto& stage = saved.stages[i];
 		u8 pass = secondaryTexturePass(stage);
-		bool specular = specularStage(stage);
-		if (!pass && !specular) continue;
+		bool specular = !lit && specularStage(stage);
+		if (lit ? !litOverlay(stage) : !pass && !specular) continue;
 		if (pass == MaterialMultiply && opacity != 255) continue;
 		if (specular) {
 			const auto& normal = sState.attributes[GX_VA_NRM];
@@ -2068,7 +2101,7 @@ void GXCallDisplayList(void* displayList, u32 byteCount)
 	GuRasterState actualRaster = sState.raster;
 	sState = saved;
 	sState.raster = actualRaster;
-	sTevRampDirty = true;
+	sTevRampDirty = sTevLitDirty = true;
 	sState.guPositionMatrixValid = false;
 	if (restoreFailed) { sState.textureLoadFailed = true; sState.textureEnabled = false; }
 }
