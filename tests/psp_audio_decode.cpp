@@ -11,6 +11,34 @@ static u32 word(const u8* p) { u32 v; __builtin_memcpy(&v, p, 4); return v; }
 
 int main(int argc, char** argv)
 {
+	// Compare every sample with the original division, including negative
+	// slopes, bus sums beyond one speaker's volume and clipped PCM products.
+	u32 rampChecks = 0;
+	const s32 volumes[] = {-196608,-65536,-32768,-81,-80,-79,-1,0,1,79,80,81,32767,65535,196602};
+	for (s32 start : volumes) for (s32 target : volumes) {
+		PikminPsp::AudioVolumeRamp ramp(start,target);
+		for (s32 sample = 0; sample < 80; ++sample) {
+			s32 expected = start+(target-start)*sample/80;
+			s32 actual = ramp.next(); assert(actual == expected); ++rampChecks;
+		}
+		assert(ramp.next() == target);
+	}
+	u32 cacheAcquisitions = 0;
+	for (u32 blockBytes : {5U,9U}) for (u32 offset = 0; offset < 64; ++offset) {
+		PikminPsp::AudioSampleWindow window;
+		u32 acquisitions = 0;
+		for (u32 block = 0; block < 100; ++block) {
+			uintptr_t address = 4096+offset+block*blockBytes;
+			if (window.acquire(address,blockBytes)) { ++acquisitions; ++cacheAcquisitions; }
+			assert(window.begin%64 == 0 && window.end%64 == 0);
+			assert(address >= window.begin && address+blockBytes <= window.end);
+			assert(window.end-window.begin <= 128);
+		}
+		assert(acquisitions <= 29); // Former path invalidated all 100 blocks.
+		assert(window.acquire(8191,9)); // A loop or new wave outside the window.
+		window = {}; assert(window.acquire(8191,9)); // Reset invalidates reused addresses.
+	}
+	printf("ME audio: %u exact ramp samples; AFC windows %u acquisitions vs 12800 per-block invalidations\n",rampChecks,cacheAcquisitions);
 	s32 a = 0, b = 0;
 	s16 out[16];
 	u8 block[9] = {0x10, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67};

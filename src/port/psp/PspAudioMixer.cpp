@@ -24,6 +24,7 @@ struct Voice {
 	s32 history1, history2;
 	s16 decoded[16];
 	s16 previous;
+	PikminPsp::AudioSampleWindow sampleWindow;
 };
 Voice sVoices[64] __attribute__((aligned(64)));
 // Main CPU publishes a snapshot; only completion flags and volume ramp state
@@ -60,9 +61,9 @@ __attribute__((noinline, aligned(4))) int initialiseMeWithoutSuspendHook()
 inline void meIdlePollDelay()
 {
 	// Do not hammer the shared RAM bus while waiting for a 2.5 ms audio tick.
-	// This bounded register-only loop adds a few microseconds of pickup latency
+	// This bounded register-only loop adds tens of microseconds of pickup latency
 	// without requiring an interrupt/wakeup path on the bare-metal ME.
-	for (unsigned i = 0; i < 256; ++i) asm volatile("nop");
+	for (unsigned i = 0; i < 2048; ++i) asm volatile("nop");
 }
 
 s16 voiceSample(PikminPsp::AudioMixerChannel& c, Voice& v, bool onMe)
@@ -85,7 +86,8 @@ s16 voiceSample(PikminPsp::AudioMixerChannel& c, Voice& v, bool onMe)
 		u32 block = v.position / 16;
 		if (v.decodedBlock != block) {
 			const u8* source = data + block * c.samplesSourceType;
-			if (onMe) meInvalidateRange(source, c.samplesSourceType);
+			if (onMe && v.sampleWindow.acquire(reinterpret_cast<uintptr_t>(source), c.samplesSourceType))
+				meInvalidateRange(reinterpret_cast<void*>(v.sampleWindow.begin), v.sampleWindow.end-v.sampleWindow.begin);
 			audioDecodeAfc(source, v.decoded, v.history1, v.history2, c.samplesSourceType == 5);
 			v.decodedBlock = block;
 		}
@@ -122,6 +124,7 @@ void render()
 			v.position = v.fraction = 0;
 			v.history1 = v.history2 = v.previous = 0;
 			v.decodedBlock = ~0U;
+			v.sampleWindow = {};
 			c.resetVpb = 0;
 		}
 		if (c.useConstantSample) continue;
@@ -135,6 +138,7 @@ void render()
 			m.currentVolume = c.endRequested ? 0 : m.targetVolume;
 		}
 		if (c.endRequested) targetLeft = targetRight = 0;
+		AudioVolumeRamp leftRamp(left,targetLeft), rightRamp(right,targetRight);
 		for (unsigned i = 0; i < 80; ++i) {
 			bool oscillator = c.samplesSourceType < 4;
 			s16 sample;
@@ -147,8 +151,8 @@ void render()
 			// Linear interpolation with a one-source-sample delay preserves
 			// decoder history even when pitch advances several samples at once.
 			s32 value = oscillator ? sample : v.previous + ((s32(sample - v.previous) * s32(v.fraction)) >> 12);
-			s32 l = left + (targetLeft - left) * s32(i) / 80;
-			s32 r = right + (targetRight - right) * s32(i) / 80;
+			s32 l = leftRamp.next();
+			s32 r = rightRamp.next();
 			mix[i * 2] += (value * l) >> 15;
 			mix[i * 2 + 1] += (value * r) >> 15;
 			if (oscillator) continue;
@@ -183,8 +187,10 @@ extern "C" void meLibOnProcess()
 	while (MAIL[0] == Booting) { meLibDelayPipeline(); }
 	MAIL[1] = 2;
 	meLibSync();
-	while (MAIL[0] != Stop) {
-		if (MAIL[0] == Mix) {
+	for (;;) {
+		u32 request = MAIL[0];
+		if (request == Stop) break;
+		if (request == Mix) {
 			// Allegrex owns the job snapshot. Discard the ME's prior clean copy
 			// before consuming it; writing that old copy back here can replace a
 			// newly-started voice with the previous all-idle snapshot.

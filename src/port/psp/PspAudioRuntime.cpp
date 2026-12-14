@@ -24,6 +24,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(PIKMIN_PSP_REMOTE)
+extern "C" volatile u32 gPspRemoteFlags;
+#endif
+
 namespace {
 SceUID sLock = -1, sThread = -1;
 volatile bool sRunning, sReady;
@@ -81,6 +85,9 @@ int audioThread(SceSize, void*)
 	while (sRunning) {
 		u32 workStart = sceKernelGetSystemTimeLow();
 		for (unsigned sub = 0; sub < 8 && sRunning; ++sub) {
+#if defined(PIKMIN_PSP_REMOTE)
+			if (gPspRemoteFlags & 4) { memset(sOutput[buffer], 0, sizeof(sOutput[buffer])); break; }
+#endif
 			u32 frame = sCounter + 1;
 			const u32 timingWeight = PikminPsp::audioTimingWeight(sCounter);
 			bool trace = frame >= 9 && frame <= 24;

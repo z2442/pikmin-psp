@@ -3,6 +3,10 @@ PSPDEV := $(shell psp-config --pspdev-path)
 
 PSP_BUILD ?= bootstrap
 PSP_ENABLE_GPROF ?= 0
+# Development build for tools/psp_hw: accepts controller input poked into
+# gPspRemotePad over PSPLink. Output is kept apart from the normal build.
+PSP_ENABLE_REMOTE ?= 0
+PSP_REMOTE_ENABLED := $(filter 1 ON on TRUE true YES yes,$(PSP_ENABLE_REMOTE))
 PSP_GPROF_ENABLED := $(filter 1 ON on TRUE true YES yes,$(PSP_ENABLE_GPROF))
 PSP_ENABLE_LTO ?= $(if $(filter game,$(PSP_BUILD)),$(if $(PSP_GPROF_ENABLED),0,1),0)
 PSP_LTO_ENABLED := $(filter 1 ON on TRUE true YES yes,$(PSP_ENABLE_LTO))
@@ -47,6 +51,11 @@ PSP_RENDERER_SOURCES := src/port/psp/PspRenderer.cpp
 PSP_EBOOT_TITLE := Pikmin PSP Port (GPIE01_01)
 endif
 
+ifneq ($(PSP_REMOTE_ENABLED),)
+BUILD_DIR := $(BUILD_DIR)-dev
+PSP_EBOOT_TITLE := $(PSP_EBOOT_TITLE) [dev]
+endif
+
 ifneq ($(PSP_GPROF_ENABLED),)
 BUILD_DIR := $(BUILD_DIR)-gprof
 PSP_EBOOT_TITLE := $(PSP_EBOOT_TITLE) [gprof]
@@ -88,6 +97,9 @@ ifneq ($(PSP_LTO_ENABLED),)
 CFLAGS += -flto=auto -DPIKMIN_PSP_LTO=1
 LDFLAGS += -flto=auto -O2 -fno-strict-aliasing
 endif
+ifneq ($(PSP_REMOTE_ENABLED),)
+CFLAGS += -DPIKMIN_PSP_REMOTE=1
+endif
 LIBS := -lintrafont -lpspgum -lpspgu -lpsppower -lpsprtc -lm -lstdc++
 ifneq ($(PSP_GPROF_ENABLED),)
 CFLAGS += -DPIKMIN_PSP_GPROF=1 -pg -fno-omit-frame-pointer -fno-optimize-sibling-calls
@@ -110,11 +122,14 @@ endif
 # EBOOT; a PRX loaded by PSPLINK inherits the partition selected by PSPLINK.
 PSP_LARGE_MEMORY := 1
 
-.PHONY: psp-port psp-game psp-port-gprof psp-game-gprof psp-build-config-force
+.PHONY: psp-port psp-game psp-game-dev psp-port-gprof psp-game-gprof psp-build-config-force
 psp-port: all
 
 psp-game:
 	$(MAKE) -f Makefile.psp PSP_BUILD=game all
+
+psp-game-dev:
+	$(MAKE) -f Makefile.psp PSP_BUILD=game PSP_ENABLE_REMOTE=1 all
 
 psp-port-gprof:
 	$(MAKE) -f Makefile.psp PSP_BUILD=bootstrap PSP_ENABLE_GPROF=1 all

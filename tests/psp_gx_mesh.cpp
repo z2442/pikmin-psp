@@ -43,6 +43,8 @@ int guDepthMask, guDepthFunction, guFrontFace;
 u32 guBlend[5], guAlpha[3], guPixelMask;
 bool recordGeometry = true;
 ScePspFMatrix4 modelMatrix;
+ScePspFMatrix4 textureGenerationMatrix;
+int textureMappingMode, textureProjectionSource;
 ScePspFMatrix4 bones[8];
 std::vector<PspGxVertex> triangles;
 struct MovieVertex { u16 u, v; s16 x, y, z; };
@@ -63,8 +65,10 @@ u32 pictureResidentCalls;
 u32 meshClockReads;
 bool recordingPresentation;
 bool recordingTextureReads;
+bool recordingTransientReads;
 struct QueuedTextureRead { const void* pixels; std::vector<u8> bytes; };
 std::vector<QueuedTextureRead> queuedTextureReads;
+std::vector<QueuedTextureRead> queuedTransientReads;
 u32 displayVcount, vblankWaits, gpuRefreshes;
 void* visibleBuffer;
 void* pendingBuffer;
@@ -93,6 +97,7 @@ void resetDraws()
 {
 	used = drawCalls = deferredDrawCalls = 0;
 	sCachedDrawBatch = 0;
+	sTransientUsed = sTransientPublished = 0;
 	sState.guPositionMatrixValid = false;
 	triangles.clear();
 	sprites.clear();
@@ -142,6 +147,7 @@ void checkMeshCacheTags()
 
 void equalVertex(const PspGxVertex& a, const PspGxVertex& b)
 {
+	if (a.colour != b.colour) fprintf(stderr,"Color mismatch: %08x expected %08x (draws %u, deferred %u, arena %u, batch %u)\n",a.colour,b.colour,drawCalls,deferredDrawCalls,sTransientUsed,sCachedDrawBatch);
 	assert(a.colour == b.colour);
 	if (a.u != b.u || a.v != b.v)
 		fprintf(stderr, "UV mismatch: got %.9g,%.9g expected %.9g,%.9g (source %u, matrix %u, refreshes %llu)\n",
@@ -739,6 +745,262 @@ void animatedTexCoordMeshes()
 	checkMeshCacheTags(); clearMeshCache();
 }
 
+void nativePositionTextureGeneration()
+{
+	clearMeshCache(); resetState();
+	const u32 count = 12000;
+	std::vector<std::array<f32,3>> positions(count);
+	std::vector<u8> list = {GX_TRIANGLES,u8(count >> 8),u8(count)};
+	for (u32 i = 0; i < count; ++i) {
+		positions[i] = {f32(i)*0.03125f, f32(i%37)*0.125f, f32(i%19)*-0.25f};
+		list.insert(list.end(), {6,u8(i >> 8),u8(i)});
+	}
+	GXSetVtxDesc(GX_VA_PNMTXIDX, GX_DIRECT);
+	GXSetVtxDesc(GX_VA_POS, GX_INDEX16);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+	GXSetArray(GX_VA_POS, positions.data(), sizeof(positions[0]));
+	sState.textureEnabled = true;
+	Mtx matrix = {{0.5f,0.25f,0,0.5f},{0,0.5f,0.25f,0.5f},{0.125f,0.25f,0.5f,-3}};
+	GXLoadTexMtxImm(matrix, GX_TEXMTX1, GX_MTX3x4);
+	GXSetTexCoordGen2(GX_TEXCOORD0, GX_TG_MTX2X4, GX_TG_POS, GX_TEXMTX1, GX_FALSE, GX_PTIDENTITY);
+	compareList(list.data(), list.size());
+	auto* entry = findCachedMesh(list.data(), list.size());
+	assert(entry && entry->vertexCount == count);
+	const u8* storage = entry->storage;
+	std::vector<u8> original(storage, storage+entry->allocationBytes);
+	u64 decoded = sTimings.decodedVertices, refreshes = sTimings.texCoordRefreshes;
+	u64 generated = sTimings.positionTexGenDraws;
+	for (u32 frame = 0; frame < 12; ++frame) {
+		meshCacheGpuIdle();
+		matrix[0][3] += 0.0625f; matrix[1][0] -= 0.03125f;
+		// DGX loads a 3x4 projection matrix but uses a 2x4 generator. Its
+		// varying third row must have no effect on either generated UV.
+		matrix[2][3] += 0.25f;
+		GXLoadTexMtxImm(matrix, GX_TEXMTX1, GX_MTX3x4);
+		sState.positionMatrices[2][0][3] += 2;
+		resetDraws(); referenceList(list.data(),list.data()+list.size());
+		std::vector<PspGxVertex> expected = triangles;
+		resetDraws();
+		for (u32 draw = 0; draw < 3; ++draw) {
+			triangles.clear();
+			assert(drawMeshList(list.data(),list.data()+list.size()));
+			assert(textureMappingMode == GU_TEXTURE_MATRIX && textureProjectionSource == GU_POSITION);
+			assert(triangles.size() == expected.size());
+			for (u32 i = 0; i < triangles.size(); ++i) equalVertex(triangles[i],expected[i]);
+		}
+		assert(sTransientUsed == 0 && sTimings.texCoordRefreshes == refreshes);
+		assert(entry->storage == storage && !memcmp(storage,original.data(),original.size()));
+	}
+	assert(sTimings.decodedVertices == decoded && sTimings.positionTexGenDraws == generated+36);
+	// Ordinary immediate UI/effect draws must switch away from projection
+	// mode, even when their vertex coordinates have not changed.
+	PspGxVertex ordinary[] = {{0.25f,0.5f,0xffffffff,1,2,3},{0.5f,0.75f,0xffffffff,4,5,6},{1,0,0xffffffff,7,8,9}};
+	triangles.clear(); submitVertices(ordinary,3,GU_TRIANGLES);
+	assert(textureMappingMode == GU_TEXTURE_COORDS && triangles.size() == 3);
+	for (u32 i = 0; i < 3; ++i) assert(triangles[i].u == ordinary[i].u && triangles[i].v == ordinary[i].v);
+	// Material overlays restore both the mapping mode and texture matrix.
+	assert(drawMeshList(list.data(),list.data()+list.size()));
+	GuRasterState saved = sState.raster;
+	setGuTextureMapping(GU_TEXTURE_COORDS,GU_POSITION);
+	Mtx changed = {{1,0,0,7},{0,1,0,8},{0,0,0,1}};
+	setGuTextureGenerationMatrix(changed);
+	restoreMaterialRaster(saved);
+	assert(textureMappingMode == GU_TEXTURE_MATRIX);
+	ScePspFMatrix4 expectedMatrix = positionMatrix(saved.textureGenerationMatrix);
+	assert(!memcmp(&textureGenerationMatrix,&expectedMatrix,sizeof(expectedMatrix)));
+	// Affine 3x4 generation and the legacy zero-q case are also exact.
+	for (f32 q : {1.0f,0.0f,1e-9f}) {
+		matrix[2][0] = matrix[2][1] = matrix[2][2] = 0; matrix[2][3] = q;
+		GXLoadTexMtxImm(matrix,GX_TEXMTX1,GX_MTX3x4);
+		GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX3X4,GX_TG_POS,GX_TEXMTX1,GX_FALSE,GX_PTIDENTITY);
+		assert(hardwarePositionTexGen(false));
+		const u8 small[] = {GX_TRIANGLES,0,3,6,0,0,6,0,1,6,0,2};
+		compareList(small,sizeof(small));
+	}
+	// Projective division, mixed matrices, and skinned or 2D vertices retain
+	// their existing CPU path. Check the projective zero-crossing output.
+	matrix[2][0] = 0.5f; matrix[2][3] = 0;
+	GXLoadTexMtxImm(matrix,GX_TEXMTX1,GX_MTX3x4);
+	assert(!hardwarePositionTexGen(false));
+	const u8 small[] = {GX_TRIANGLES,0,3,6,0,0,6,0,1,6,0,2};
+	compareList(small,sizeof(small));
+	matrix[2][0] = 0; matrix[2][3] = 0.5f;
+	GXLoadTexMtxImm(matrix,GX_TEXMTX1,GX_MTX3x4);
+	compareList(small,sizeof(small));
+	GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX2X4,GX_TG_POS,GX_TEXMTX1,GX_FALSE,GX_PTIDENTITY);
+	assert(!hardwarePositionTexGen(true));
+	sState.transform3D = false; assert(!hardwarePositionTexGen(false)); sState.transform3D = true;
+	sState.normalTextureByPosition = true; assert(!hardwarePositionTexGen(false)); sState.normalTextureByPosition = false;
+	GXSetVtxDesc(GX_VA_TEX0MTXIDX,GX_DIRECT); assert(!hardwarePositionTexGen(false));
+	const u8 selected[] = {GX_TRIANGLES,0,3,6,GX_TEXMTX1,0,0,6,GX_IDENTITY,0,1,6,GX_TEXMTX1,0,2};
+	compareList(selected,sizeof(selected));
+	clearMeshCache();
+	puts("Native position texture generation: 12,000 animated vertices, no UV refresh/copy, projection and UI/material restoration verified");
+}
+
+void nativeUvTextureGeneration()
+{
+	for (bool skinned : {false,true}) for (GXTexGenSrc source : {GX_TG_TEX0,GX_TG_TEX1}) {
+		clearMeshCache(); resetState();
+		const u32 count = 12000;
+		std::vector<std::array<f32,3>> positions(count);
+		std::vector<std::array<f32,2>> uv[2] = {std::vector<std::array<f32,2>>(count),std::vector<std::array<f32,2>>(count)};
+		std::vector<u8> list = {GX_TRIANGLES,u8(count >> 8),u8(count)};
+		for (u32 i = 0; i < count; ++i) {
+			positions[i] = {f32(i)*0.03125f,f32(i%37)*0.125f,f32(i%19)*-0.25f};
+			uv[0][i] = {f32(i%7)*0.25f,f32(i%13)*0.125f};
+			uv[1][i] = {f32(i%17)*-0.25f,f32(i%23)*0.5f};
+			list.insert(list.end(), {u8(skinned ? i%3*3 : 6),u8(i >> 8),u8(i),u8(i >> 8),u8(i),u8(i >> 8),u8(i)});
+		}
+		GXSetVtxDesc(GX_VA_PNMTXIDX,GX_DIRECT); GXSetVtxDesc(GX_VA_POS,GX_INDEX16);
+		GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_POS,GX_POS_XYZ,GX_F32,0);
+		GXSetArray(GX_VA_POS,positions.data(),sizeof(positions[0]));
+		for (u32 i = 0; i < 2; ++i) {
+			GXSetVtxDesc(GXAttr(GX_VA_TEX0+i),GX_INDEX16);
+			GXSetVtxAttrFmt(GX_VTXFMT0,GXAttr(GX_VA_TEX0+i),GX_TEX_ST,GX_F32,0);
+			GXSetArray(GXAttr(GX_VA_TEX0+i),uv[i].data(),sizeof(uv[i][0]));
+		}
+		sState.textureEnabled = true;
+		Mtx matrix = {{0.5f,0.25f,0,0.5f},{-0.25f,0.5f,0,0.5f},{0.125f,0.25f,0.5f,-3}};
+		GXLoadTexMtxImm(matrix,GX_TEXMTX2,GX_MTX3x4);
+		GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX2X4,source,GX_TEXMTX2,GX_FALSE,GX_PTIDENTITY);
+		compareList(list.data(),list.size());
+		auto* entry = findCachedMesh(list.data(),list.size());
+		assert(entry && entry->rawTexCoords && entry->hasTexCoordInputs && entry->vertexCount == count);
+		const u8* storage = entry->storage;
+		std::vector<u8> original(storage,storage+entry->allocationBytes);
+		u64 decoded = sTimings.decodedVertices, refreshes = sTimings.texCoordRefreshes;
+		u64 generated = sTimings.uvTexGenDraws;
+		for (u32 frame = 0; frame < 12; ++frame) {
+			meshCacheGpuIdle();
+			matrix[0][3] += 0.0625f; matrix[1][0] -= 0.03125f; matrix[2][3] += 0.25f;
+			GXLoadTexMtxImm(matrix,GX_TEXMTX2,GX_MTX3x4);
+			sState.positionMatrices[0][0][3] += 2; sState.positionMatrices[2][0][3] -= 1;
+			resetDraws(); referenceList(list.data(),list.data()+list.size());
+			std::vector<PspGxVertex> expected = triangles;
+			resetDraws();
+			for (u32 draw = 0; draw < 3; ++draw) {
+				triangles.clear(); assert(drawMeshList(list.data(),list.data()+list.size()));
+				assert(textureMappingMode == GU_TEXTURE_MATRIX && textureProjectionSource == GU_UV);
+				assert(triangles.size() == expected.size());
+				for (u32 i = 0; i < triangles.size(); ++i) equalVertex(triangles[i],expected[i]);
+			}
+			assert(sTransientUsed == 0 && sTimings.texCoordRefreshes == refreshes);
+			assert(entry->storage == storage && !memcmp(storage,original.data(),original.size()));
+		}
+		assert(sTimings.decodedVertices == decoded && sTimings.uvTexGenDraws == generated+36);
+		// A matrix may cross from affine to projective and back while the same
+		// cached raw stream is live. Both fallbacks must generate UVs, including
+		// a matrix matching the original cache key and zero-q vertices.
+		const u8 small[] = {GX_TRIANGLES,0,3,0,0,0,0,0,0,0,3,0,1,0,1,0,1,0,0,2,0,2,0,2};
+		matrix[2][0] = matrix[2][1] = matrix[2][2] = 0; matrix[2][3] = 1;
+		GXLoadTexMtxImm(matrix,GX_TEXMTX2,GX_MTX3x4);
+		GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX3X4,source,GX_TEXMTX2,GX_FALSE,GX_PTIDENTITY);
+		compareList(small,sizeof(small));
+		auto* smallEntry = findCachedMesh(small,sizeof(small)); assert(smallEntry && smallEntry->rawTexCoords);
+		for (f32 q : {0.5f,0.0f,1.0f}) {
+			matrix[2][0] = q == 0 ? 0.5f : 0; matrix[2][3] = q;
+			GXLoadTexMtxImm(matrix,GX_TEXMTX2,GX_MTX3x4);
+			compareList(small,sizeof(small));
+			assert(findCachedMesh(small,sizeof(small)) == smallEntry);
+			assert(textureMappingMode == (q == 1 ? GU_TEXTURE_MATRIX : GU_TEXTURE_COORDS));
+		}
+		// Raw UVs also restore correctly after texture disable and source edits.
+		sState.transform3D = false; compareList(small,sizeof(small));
+		assert(textureMappingMode == GU_TEXTURE_COORDS && findCachedMesh(small,sizeof(small)) == smallEntry);
+		sState.transform3D = true; compareList(small,sizeof(small));
+		assert(textureMappingMode == GU_TEXTURE_MATRIX && findCachedMesh(small,sizeof(small)) == smallEntry);
+		sState.textureEnabled = false; compareList(small,sizeof(small)); sState.textureEnabled = true;
+		uv[source-GX_TG_TEX0][1][0] += 0.5f; compareList(small,sizeof(small));
+		assert(findCachedMesh(small,sizeof(small)) != smallEntry);
+		clearMeshCache();
+	}
+	puts("Native UV texture generation: 12,000 animated vertices across rigid/skinned and independent UV streams; zero warm-frame copies; projective fallback and source edits verified");
+}
+
+void nativeNormalTextureGeneration()
+{
+	for (bool byPosition : {false,true}) for (bool nbt : {false,true}) {
+		clearMeshCache(); resetState();
+		const u32 count = 12000;
+		std::vector<std::array<f32,3>> positions(count), normals(count);
+		std::vector<u8> list = {GX_TRIANGLES,u8(count >> 8),u8(count)};
+		for (u32 i = 0; i < count; ++i) {
+			positions[i] = {f32(i)*0.03125f,f32(i%37)*0.125f,f32(i%19)*-0.25f};
+			// Preserve non-unit and zero normals; GU_NORMAL must not normalize.
+			normals[i] = {f32(i%7)*-0.25f,f32(i%13)*0.125f,f32(i%5)*0.5f};
+			list.insert(list.end(),{6,u8(i>>8),u8(i),u8(i>>8),u8(i)});
+		}
+		GXAttr normalAttr = nbt ? GX_VA_NBT : GX_VA_NRM;
+		GXSetVtxDesc(GX_VA_PNMTXIDX,GX_DIRECT); GXSetVtxDesc(GX_VA_POS,GX_INDEX16);
+		GXSetVtxDesc(normalAttr,GX_INDEX16);
+		GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_POS,GX_POS_XYZ,GX_F32,0);
+		GXSetVtxAttrFmt(GX_VTXFMT0,normalAttr,GX_NRM_XYZ,GX_F32,0);
+		GXSetArray(GX_VA_POS,positions.data(),sizeof(positions[0]));
+		GXSetArray(normalAttr,normals.data(),sizeof(normals[0]));
+		Mtx matrix = {{0.5f,0.25f,0.125f,0.5f},{-0.25f,0.5f,-0.125f,0.5f},{0,0,0,1}};
+		Mtx unused = {{1,0,0,7},{0,1,0,8},{0,0,0,1}};
+		GXLoadTexMtxImm(unused,GX_TEXMTX0,GX_MTX3x4);
+		u32 selector = byPosition ? GX_TEXMTX2 : GX_TEXMTX0;
+		GXLoadTexMtxImm(matrix,selector,GX_MTX3x4);
+		GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX3X4,GX_TG_NRM,GX_TEXMTX0,GX_FALSE,GX_PTIDENTITY);
+		sState.normalTextureByPosition = byPosition; sState.textureEnabled = true;
+		compareList(list.data(),list.size());
+		auto* entry = findCachedMesh(list.data(),list.size());
+		assert(entry && entry->vertexSize == sizeof(PspGxNormalVertex) && !entry->hasTexCoordInputs);
+		assert(entry->nativeBytes == count*(sizeof(PspGxNormalVertex)+sizeof(u16)));
+		assert(entry->nativeBytes < count*(sizeof(PspGxVertex)+sizeof(MeshTexCoordInput)+sizeof(u16)));
+		const u8* storage = entry->storage;
+		std::vector<u8> original(storage,storage+entry->allocationBytes);
+		u64 decoded = sTimings.decodedVertices, refreshes = sTimings.texCoordRefreshes;
+		u64 generated = sTimings.normalTexGenDraws;
+		for (u32 frame = 0; frame < 12; ++frame) {
+			meshCacheGpuIdle();
+			matrix[0][3] += 0.0625f; matrix[1][0] -= 0.03125f;
+			GXLoadTexMtxImm(matrix,selector,GX_MTX3x4);
+			sState.positionMatrices[2][0][3] += 2;
+			resetDraws(); referenceList(list.data(),list.data()+list.size());
+			std::vector<PspGxVertex> expected = triangles;
+			resetDraws();
+			for (u32 draw = 0; draw < 3; ++draw) {
+				triangles.clear(); assert(drawMeshList(list.data(),list.data()+list.size()));
+				assert(textureMappingMode == GU_TEXTURE_MATRIX && textureProjectionSource == GU_NORMAL);
+				assert(triangles.size() == expected.size());
+				for (u32 i = 0; i < triangles.size(); ++i) equalVertex(triangles[i],expected[i]);
+			}
+			assert(sTransientUsed == 0 && sTimings.texCoordRefreshes == refreshes);
+			assert(entry->storage == storage && !memcmp(storage,original.data(),original.size()));
+		}
+		assert(sTimings.decodedVertices == decoded && sTimings.normalTexGenDraws == generated+36);
+		const u8 small[] = {GX_TRIANGLES,0,3,6,0,0,0,0,6,0,1,0,1,6,0,2,0,2};
+		compareList(small,sizeof(small));
+		auto* smallEntry = findCachedMesh(small,sizeof(small));
+		assert(smallEntry && smallEntry->vertexSize == sizeof(PspGxNormalVertex));
+		for (f32 q : {0.5f,0.0f,1.0f}) {
+			matrix[2][0] = q == 0 ? 0.5f : 0; matrix[2][3] = q;
+			GXLoadTexMtxImm(matrix,selector,GX_MTX3x4);
+			compareList(small,sizeof(small));
+			assert(findCachedMesh(small,sizeof(small)) == smallEntry);
+			assert(textureMappingMode == (q == 1 ? GU_TEXTURE_MATRIX : GU_TEXTURE_COORDS));
+		}
+		sState.transform3D = false; compareList(small,sizeof(small)); sState.transform3D = true;
+		sState.textureEnabled = false; compareList(small,sizeof(small)); sState.textureEnabled = true;
+		compareList(small,sizeof(small)); assert(findCachedMesh(small,sizeof(small)) == smallEntry);
+		normals[1][0] += 0.5f; compareList(small,sizeof(small)); assert(findCachedMesh(small,sizeof(small)) != smallEntry);
+		// Bones transform normal attributes on GE. Keep mixed-bone and matrix
+		// selector streams on the established CPU path to avoid double rotation.
+		const u8 mixed[] = {GX_TRIANGLES,0,3,0,0,0,0,0,6,0,1,0,1,0,0,2,0,2};
+		compareList(mixed,sizeof(mixed));
+		assert(findCachedMesh(mixed,sizeof(mixed))->vertexSize == sizeof(PspGxSkinnedVertex));
+		GXSetVtxDesc(GX_VA_TEX0MTXIDX,GX_DIRECT);
+		const u8 selected[] = {GX_TRIANGLES,0,3,6,GX_TEXMTX0,0,0,0,0,6,GX_TEXMTX2,0,1,0,1,6,GX_IDENTITY,0,2,0,2};
+		compareList(selected,sizeof(selected));
+		assert(findCachedMesh(selected,sizeof(selected))->vertexSize == sizeof(PspGxVertex));
+		clearMeshCache();
+	}
+	puts("Native normal texture generation: 12,000 animated vertices, 36-byte streams replace 40-byte vertex/input pairs; non-unit normals, rigid matrix slots, NBT, projective/2D/bone/selector fallbacks verified");
+}
+
 void movieFrame()
 {
 	resetState(); resetDraws();
@@ -819,6 +1081,78 @@ void benchmarkModels(const std::vector<ModelDraw>& modelDraws)
 	printf("  native conversion ratio: %.2fx (not PSP FPS)\n", milliseconds[0] / milliseconds[1]);
 	recordGeometry = true;
 	clearMeshCache();
+}
+
+void nativeMapUvAnimation(const std::vector<ModelDraw>& draws)
+{
+	clearMeshCache();
+	u32 tested = 0;
+	for (const auto& draw : draws) {
+		sState = draw.state;
+		// The recorded metadata is not the current mock GE state. Force the
+		// first reference draw to establish its mapping/matrix explicitly.
+		sState.raster = {};
+		if (sState.attributes[GX_VA_TEX1].source == GX_NONE) continue;
+		// Practice/Forest secondary material stages use TEX1 with a 2x4
+		// animated matrix. Replay those real FIFO indices and UV arrays.
+		Mtx matrix = {{0.5f,0.25f,0,0.5f},{-0.25f,0.5f,0,0.5f},{0,0,0,1}};
+		sState.materialTexCoord = 1; sState.textureEnabled = true;
+		GXLoadTexMtxImm(matrix,GX_TEXMTX0,GX_MTX2x4);
+		GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX2X4,GX_TG_TEX1,GX_TEXMTX0,GX_FALSE,GX_PTIDENTITY);
+		if (!hardwareUvTexGen()) continue;
+		u64 decoded = 0;
+		for (u32 frame = 0; frame < 2; ++frame) {
+			meshCacheGpuIdle(); matrix[0][3] += 0.125f; matrix[1][0] -= 0.0625f;
+			GXLoadTexMtxImm(matrix,GX_TEXMTX0,GX_MTX2x4);
+			resetDraws(); referenceList(draw.list,draw.list+draw.bytes);
+			std::vector<PspGxVertex> expected = triangles;
+			resetDraws(); assert(drawMeshList(draw.list,draw.list+draw.bytes));
+			assert(textureMappingMode == GU_TEXTURE_MATRIX && textureProjectionSource == GU_UV);
+			assert(triangles.size() == expected.size());
+			for (u32 i = 0; i < triangles.size(); ++i) equalVertex(triangles[i],expected[i]);
+			if (!frame) decoded = sTimings.decodedVertices;
+			else assert(sTransientUsed == 0 && sTimings.decodedVertices == decoded);
+		}
+		++tested;
+	}
+	clearMeshCache();
+	printf("Retail map secondary UVs: %u real lists match CPU coordinates across animation; zero warm-frame vertex copies\n",tested);
+}
+
+void nativeModelNormalAnimation(const std::vector<ModelDraw>& draws)
+{
+	clearMeshCache();
+	u32 native = 0, fallback = 0;
+	for (const auto& draw : draws) {
+		sState = draw.state; sState.raster = {};
+		if (!sState.attributes[GX_VA_NRM].array) continue;
+		sState.materialTexCoord = 0; sState.textureEnabled = true; sState.normalTextureByPosition = true;
+		GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX3X4,GX_TG_NRM,GX_TEXMTX0,GX_FALSE,GX_PTIDENTITY);
+		u64 decoded = 0;
+		bool nativeStream = false;
+		for (u32 frame = 0; frame < 2; ++frame) {
+			meshCacheGpuIdle();
+			for (u32 slot = 0; slot < 10; ++slot) {
+				Mtx matrix = {{0.5f,0.25f,0.125f,0.5f+slot*0.0625f+frame*0.125f},
+				    {-0.25f,0.5f,-0.125f,0.5f-frame*0.0625f},{0,0,0,1}};
+				GXLoadTexMtxImm(matrix,GX_TEXMTX0+slot*3,GX_MTX3x4);
+			}
+			resetDraws(); referenceList(draw.list,draw.list+draw.bytes);
+			std::vector<PspGxVertex> expected = triangles;
+			resetDraws(); assert(drawMeshList(draw.list,draw.list+draw.bytes));
+			assert(triangles.size() == expected.size());
+			for (u32 i = 0; i < triangles.size(); ++i) equalVertex(triangles[i],expected[i]);
+			auto* entry = findCachedMesh(draw.list,draw.bytes); assert(entry);
+			if (!frame) { decoded=sTimings.decodedVertices; nativeStream=entry->vertexSize==sizeof(PspGxNormalVertex); }
+			else {
+				assert(sTimings.decodedVertices == decoded);
+				if (nativeStream) assert(sTransientUsed == 0 && textureProjectionSource == GU_NORMAL);
+			}
+		}
+		if (nativeStream) ++native; else ++fallback;
+	}
+	clearMeshCache();
+	printf("Retail reflection animation: %u native-normal lists with zero warm-frame copies, %u CPU fallbacks; all match CPU reference\n",native,fallback);
 }
 
 void modelTest(const char* path)
@@ -928,6 +1262,8 @@ void modelTest(const char* path)
 		r.pos = next;
 	}
 	printf("%s: identical triangles, GPU draws %u -> %u\n", path, oldDraws, newDraws);
+	if (strstr(path,"/courses/")) nativeMapUvAnimation(modelDraws);
+	nativeModelNormalAnimation(modelDraws);
 	benchmarkModels(modelDraws);
 	RecordedModel keep;
 	keep.data = std::move(r.data); keep.positions = std::move(positions); keep.normals = std::move(normals);
@@ -944,6 +1280,13 @@ void* sceGuGetMemory(int size) { u32 start = used; used += (size + 15) & ~15U; a
 int sceGuCheckList() { return used; }
 int sceGuFinish() { if (recordingPresentation) presentationEvents.push_back(0); return 0; }
 int sceGuSync(int, int) {
+	if (recordingTransientReads) {
+		for (const auto& read : queuedTransientReads) {
+			assert(!memcmp(read.pixels,read.bytes.data(),read.bytes.size()));
+			assert(static_cast<const u8*>(read.pixels)+read.bytes.size() <= sTransientVertices+sTransientPublished);
+		}
+		queuedTransientReads.clear();
+	}
 	if (recordingTextureReads) {
 		for (const auto& read : queuedTextureReads) assert(!memcmp(read.pixels, read.bytes.data(), read.bytes.size()));
 		queuedTextureReads.clear();
@@ -1014,14 +1357,29 @@ void sceGuTexFilter(int, int) {}
 void sceGuTexWrap(int u, int v) { movieWrapU = u; movieWrapV = v; }
 void sceGuTexScale(float, float) {}
 void sceGuTexOffset(float, float) {}
+void sceGuTexMapMode(int mode, unsigned int, unsigned int) { textureMappingMode = mode; }
+void sceGuTexProjMapMode(int source) { textureProjectionSource = source; }
 void sceGuTexFlush() {}
 void sceGuFog(float, float, unsigned int) {}
 void OSReport(const char*, ...) {}
-void sceGuSetMatrix(int type, const ScePspFMatrix4* matrix) { if (type == GU_MODEL) { modelMatrix = *matrix; ++modelMatrixUploads; } }
+void sceGuSetMatrix(int type, const ScePspFMatrix4* matrix) {
+	if (type == GU_MODEL) { modelMatrix = *matrix; ++modelMatrixUploads; }
+	if (type == GU_TEXTURE) textureGenerationMatrix = *matrix;
+}
 void sceGuBoneMatrix(unsigned int index, const ScePspFMatrix4* matrix) { assert(index < 8); bones[index] = *matrix; }
 void sceGuDrawArray(int primitive, int format, int count, const void* indexData, const void* vertexData)
 {
 	++drawCalls;
+	if (recordingTransientReads) {
+		const u8* data = static_cast<const u8*>(vertexData);
+		if (data >= sTransientVertices && data < sTransientVertices+sizeof(sTransientVertices)) {
+			u32 maximum = count-1;
+			if (indexData) { maximum=0; for (int i=0;i<count;++i) maximum=MAX(maximum,static_cast<const u16*>(indexData)[i]); }
+			u32 bytes = (maximum+1)*((format & GU_WEIGHT_BITS) ? sizeof(PspGxSkinnedVertex)
+			    : (format & GU_NORMAL_BITS) ? sizeof(PspGxNormalVertex) : sizeof(PspGxVertex));
+			queuedTransientReads.push_back({data,std::vector<u8>(data,data+bytes)});
+		}
+	}
 	if (recordMaterials) materialDraws.push_back({sState.materialPass,sState.raster,moviePixels,textureFunction,textureComponents});
 	if (recordingTextureReads && sState.textureEnabled && sBoundTexture) {
 		const auto* begin = reinterpret_cast<const u8*>(sBoundTexture->pixels);
@@ -1039,6 +1397,7 @@ void sceGuDrawArray(int primitive, int format, int count, const void* indexData,
 	for (int i = 0; i < count; ++i) {
 		u32 index = indexData ? static_cast<const u16*>(indexData)[i] : i;
 		PspGxVertex v;
+		f32 nx = 0, ny = 0, nz = 0;
 		if (format & GU_WEIGHT_BITS) {
 			assert((format & GU_WEIGHT_BITS) == GU_WEIGHT_8BIT);
 			const auto& source = static_cast<const PspGxSkinnedVertex*>(vertexData)[index];
@@ -1049,7 +1408,26 @@ void sceGuDrawArray(int primitive, int format, int count, const void* indexData,
 				f32 weight = source.weights[b] * (1.0f / 128.0f);
 				v.x += part.x * weight; v.y += part.y * weight; v.z += part.z * weight;
 			}
+		} else if (format & GU_NORMAL_BITS) {
+			assert((format & GU_NORMAL_BITS) == GU_NORMAL_32BITF);
+			const auto& source = static_cast<const PspGxNormalVertex*>(vertexData)[index];
+			v = {source.u,source.v,source.colour,source.x,source.y,source.z};
+			nx=source.nx; ny=source.ny; nz=source.nz;
 		} else v = static_cast<const PspGxVertex*>(vertexData)[index];
+		if (textureMappingMode == GU_TEXTURE_MATRIX && !(format & GU_TRANSFORM_2D)) {
+			assert(textureProjectionSource == GU_POSITION || textureProjectionSource == GU_UV || textureProjectionSource == GU_NORMAL);
+			// GE position texture generation precedes the model/view matrix.
+			assert(textureProjectionSource != GU_POSITION || !(format & GU_WEIGHT_BITS));
+			assert(textureProjectionSource != GU_NORMAL || ((format & GU_NORMAL_BITS) && !(format & GU_WEIGHT_BITS)));
+			const f32* m = reinterpret_cast<const f32*>(&textureGenerationMatrix);
+			f32 x = textureProjectionSource == GU_POSITION ? v.x : textureProjectionSource == GU_NORMAL ? nx : v.u;
+			f32 y = textureProjectionSource == GU_POSITION ? v.y : textureProjectionSource == GU_NORMAL ? ny : v.v;
+			f32 z = textureProjectionSource == GU_POSITION ? v.z : textureProjectionSource == GU_NORMAL ? nz : 0;
+			v.u = m[0]*x + m[4]*y + m[8]*z + m[12];
+			v.v = m[1]*x + m[5]*y + m[9]*z + m[13];
+			f32 q = m[2]*x + m[6]*y + m[10]*z + m[14];
+			assert(q == 1); v.u /= q; v.v /= q;
+		}
 		transform(v, modelMatrix);
 		vertices.push_back(v);
 	}
@@ -1086,23 +1464,30 @@ extern "C" void sceGuSendCommandi(int command, int argument)
 		// cache, verifying that both encoded addresses select the same entry.
 		const void* vertices = nullptr;
 		const u16* indices = nullptr;
+		const u32 arena = reinterpret_cast<uintptr_t>(sTransientVertices) & 0xfffffff;
+		const bool arenaVertex = vertexAddress >= arena && vertexAddress-arena < sTransientUsed;
+		if (arenaVertex) vertices = sTransientVertices + vertexAddress-arena;
+		const bool indexed = (format & GU_INDEX_BITS) != 0;
+		if (indexed && indexAddress >= arena && indexAddress-arena < sTransientUsed)
+			indices = reinterpret_cast<const u16*>(sTransientVertices + indexAddress-arena);
 		u64 latestUse = 0;
 		for (auto& set : sMeshCache) for (auto& entry : set) {
 			if (!entry.storage) continue;
 			auto* v = entry.storage + kMeshCacheDataOffset;
 			auto* i = reinterpret_cast<u16*>(v + entry.vertexCount * entry.vertexSize);
-			if ((reinterpret_cast<uintptr_t>(v) & 0xfffffff) == vertexAddress
-			    && (reinterpret_cast<uintptr_t>(i) & 0xfffffff) == indexAddress
+			if ((arenaVertex || (reinterpret_cast<uintptr_t>(v) & 0xfffffff) == vertexAddress)
+			    && indexed && (reinterpret_cast<uintptr_t>(i) & 0xfffffff) == indexAddress
 			    && entry.lastUse > latestUse) {
 				// ASan puts different allocation sizes in separate 64-bit address
 				// regions whose low GE address bits can alias. The current lookup
 				// has the newest use serial; PSP addresses have no such ambiguity.
 				latestUse = entry.lastUse;
 				assert(entry.gpuEpoch == sMeshCacheEpoch);
-				vertices = v; indices = i;
+				if (!arenaVertex) vertices = v;
+				indices = i;
 			}
 		}
-		assert(vertices && indices);
+		assert(vertices && (!indexed || indices));
 		++deferredDrawCalls;
 		sceGuDrawArray((argument >> 16) & 7, format, argument & 0xffff, indices, vertices);
 		break;
@@ -1368,6 +1753,52 @@ void nativeMaterialPasses()
 	recordMaterials = false; clearMeshCache();
 	meshCacheGpuIdle(); for (auto& texture : sTextureCache) releaseTexture(texture);
 	puts("Native material passes: independent UV/matrix/normal streams, alpha/add/whiten blends, cached animation, queued texture lifetime and render-state restoration passed");
+}
+
+void cachedTransientSubmission()
+{
+	for (u32 sample = 0; sample < 1024; ++sample) {
+		Mtx matrix;
+		for (u32 row=0;row<3;++row) for (u32 column=0;column<4;++column) matrix[row][column] = (s32(sample*37+row*13+column*7)-15000)/17.0f;
+		u32 commands[13]; modelMatrixCommands(matrix,commands);
+		const auto sdkMatrix = positionMatrix(matrix);
+		const f32* packed = reinterpret_cast<const f32*>(&sdkMatrix);
+		assert(commands[0] == 0x3a000000);
+		for (u32 column=0;column<4;++column) for (u32 row=0;row<3;++row) {
+			u32 bits; memcpy(&bits,packed+column*4+row,4);
+			assert(commands[1+column*3+row] == (0x3b000000 | (bits>>8)));
+		}
+	}
+	clearMeshCache(); resetState(); resetDraws(); sState.listOpen = true;
+	recordingTransientReads = true;
+	u64 kicks = sTimings.transientKicks, deferred = sTimings.transientDeferredDraws;
+	for (u32 draw = 0; draw < 33; ++draw) {
+		GXBegin(GX_QUADS,GX_VTXFMT0,4);
+		for (u32 i = 0; i < 4; ++i) { GXPosition3f32(draw,i,0); GXTexCoord2f32(i&1,i>>1); }
+		GXEnd();
+	}
+	assert(drawCalls == 33 && deferredDrawCalls == 30 && queuedTransientReads.size() == 33);
+	assert(sTimings.transientKicks-kicks == 3 && sTimings.transientDeferredDraws-deferred == 30);
+	assert(used == 0); // No transient SDK allocation/stall updates.
+	assert(sTransientPublished == sTransientUsed && sTransientUsed == 33*256);
+	// Finish must publish a partial batch before the GE consumes its vertices.
+	GXBegin(GX_TRIANGLES,GX_VTXFMT0,3);
+	for (u32 i=0;i<3;++i) GXPosition3f32(10,i,0);
+	GXEnd(); assert(sTransientPublished < sTransientUsed);
+	finishGuList(); sceGuSync(GU_SYNC_FINISH,GU_SYNC_WHAT_DONE);
+	assert(queuedTransientReads.empty() && sTransientPublished == sTransientUsed);
+	// All arena bytes remain alive until an exhaustion sync; only then may
+	// allocation wrap and overwrite the first frame's geometry.
+	u32 paddingBytes = sizeof(sTransientVertices)-sTransientUsed;
+	void* padding = allocateTransientVertices(paddingBytes); assert(padding);
+	memset(padding,0xa5,paddingBytes);
+	u64 splits = sTimings.transientArenaSplits, epoch = sMeshCacheEpoch;
+	void* next = allocateTransientVertices(64);
+	assert(next == sTransientVertices && sTransientUsed == 64 && sTransientPublished == 0);
+	assert(sTimings.transientArenaSplits == splits+1 && sMeshCacheEpoch == epoch+1);
+	recordingTransientReads = false; sState.listOpen = false;
+	meshCacheGpuIdle();
+	puts("Cached transient arena: 33 quads use 3 draw publications and zero SDK allocations; partial batches, cache-line ownership and synchronized arena wrap passed");
 }
 
 void nativeSpecularPass()
@@ -1848,6 +2279,7 @@ void textureTransparency()
 
 void textureHeapPressure()
 {
+	clearMeshCache();
 	recordGeometry = false;
 	meshCacheGpuIdle();
 	for (auto& texture : sTextureCache) releaseTexture(texture);
@@ -1900,6 +2332,35 @@ void textureHeapPressure()
 	meshCacheGpuIdle(); releaseTexture(*a);
 	recordGeometry = true;
 	puts("Texture heap pressure: idle reclamation, queued-read lifetime, full-cache sync and failed-upload recovery passed");
+}
+
+void textureMeshHeapPressure()
+{
+	clearMeshCache(); resetState(); resetDraws();
+	meshCacheGpuIdle(); for (auto& texture : sTextureCache) releaseTexture(texture);
+	f32 positions[][3] = {{0,0,0},{1,0,0},{0,1,0}};
+	GXSetVtxDesc(GX_VA_POS,GX_INDEX8); GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_POS,GX_POS_XYZ,GX_F32,0);
+	GXSetArray(GX_VA_POS,positions,12);
+	u8 oldList[] = {GX_TRIANGLES,0,3,0,1,2}, currentList[] = {GX_TRIANGLES,0,3,2,1,0};
+	assert(drawMeshList(oldList,oldList+sizeof(oldList)));
+	for (u32 i=0;i<20;++i) meshCacheGpuIdle();
+	assert(drawMeshList(currentList,currentList+sizeof(currentList)));
+	assert(drawMeshList(currentList,currentList+sizeof(currentList)));
+	auto* pinned = findCachedMesh(currentList,sizeof(currentList)); assert(pinned);
+	const u8* storage = pinned->storage;
+	std::vector<u8> bytes(storage,storage+pinned->allocationBytes);
+	u8 images[2][64]; memset(images[0],0x55,64); memset(images[1],0xaa,64);
+	auto* retained = convertTexture(images[0],8,8,GX_TF_I8); assert(retained);
+	u64 meshReclaims = sTimings.textureMeshReclaims, evictions = sTimings.textureMemoryEvictions;
+	allocationFailures = 1;
+	assert(convertTexture(images[1],8,8,GX_TF_I8));
+	assert(sTimings.textureMeshReclaims == meshReclaims+1 && sTimings.textureMemoryEvictions == evictions);
+	assert(retained->pixels && !findCachedMesh(oldList,sizeof(oldList)));
+	assert(pinned->storage == storage && !memcmp(storage,bytes.data(),bytes.size()));
+	assert(!reclaimStaleMeshesForTexture(1024)); // Fresh/pinned mesh remains live.
+	checkMeshCacheTags(); clearMeshCache();
+	meshCacheGpuIdle(); for (auto& texture : sTextureCache) releaseTexture(texture);
+	puts("Dialogue heap pressure: stale scene meshes reclaimed before texture eviction; current geometry and texture pixels remain live");
 }
 
 void swizzledTextures()
@@ -2383,6 +2844,7 @@ int main(int argc, char** argv)
 	swizzledTextures();
 	textureTransparency();
 	textureHeapPressure();
+	textureMeshHeapPressure();
 	compressedTextureFormats();
 	resetState();
 	sState.texSource = GX_TG_TEX0;
@@ -2437,10 +2899,14 @@ int main(int argc, char** argv)
 	animatedCachedMeshes();
 	meshMaterialVariants();
 	animatedTexCoordMeshes();
+	nativePositionTextureGeneration();
+	nativeUvTextureGeneration();
+	nativeNormalTextureGeneration();
 	movieFrame();
 	particleColours();
 	pelletPaletteMaterial();
 	nativeMaterialPasses();
+	cachedTransientSubmission();
 	nativeSpecularPass();
 	for (int i = 1; i < argc; ++i) {
 		if (strcmp(argv[i], "--texture-model") == 0) {

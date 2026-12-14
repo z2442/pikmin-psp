@@ -22,6 +22,10 @@ DEFINE_PRINT("ControllerMgr");
 #if defined(PLATFORM_PSP)
 static SceCtrlData sPspPad;
 static u32 sPspKeyStatus;
+#if defined(PIKMIN_PSP_REMOTE)
+// Poked over PSPLink by tools/psp_hw: {enable, PSP_CTRL buttons, Lx | Ly << 8}.
+extern "C" __attribute__((used)) volatile u32 gPspRemotePad[3] = { 0, 0, 0x8080 };
+#endif
 #else
 static PADStatus sControllerPad[PAD_MAX_CONTROLLERS];
 static u32 padChannels[PAD_CHANMAX] = { PAD_CHAN0_BIT, PAD_CHAN1_BIT, PAD_CHAN2_BIT, PAD_CHAN3_BIT };
@@ -34,6 +38,13 @@ void ControllerMgr::update()
 {
 #if defined(PLATFORM_PSP)
 	sceCtrlPeekBufferPositive(&sPspPad, 1);
+#if defined(PIKMIN_PSP_REMOTE)
+	if (gPspRemotePad[0]) {
+		sPspPad.Buttons |= gPspRemotePad[1];
+		sPspPad.Lx = gPspRemotePad[2] & 255;
+		sPspPad.Ly = (gPspRemotePad[2] >> 8) & 255;
+	}
+#endif
 	sPspKeyStatus = 0;
 
 	if (sPspPad.Buttons & PSP_CTRL_CROSS)    sPspKeyStatus |= KBBTN_A;

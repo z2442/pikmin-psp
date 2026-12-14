@@ -202,10 +202,14 @@ extern "C" BOOL Jac_PlayEventAction(int a0, int a1)
 extern "C" void Jac_PlayOrimaSe(u32 a0)
 {
 	if (!PikminPsp::audioReady()) return ;
-	PikminPsp::audioLog("game audio call: PlayOrimaSe begin id=0x%x", (unsigned)a0);
+	// Footsteps call this throughout gameplay. Each diagnostic opens, writes
+	// and closes a Memory Stick file, including while the audio lock is held.
+	static u32 tracedCalls;
+	const bool trace = tracedCalls < 4;
+	if (trace) { ++tracedCalls; PikminPsp::audioLog("game audio call: PlayOrimaSe begin id=0x%x", (unsigned)a0); }
 	PikminPsp::AudioLock lock;
 	PspImpl_Jac_PlayOrimaSe(a0);
-	PikminPsp::audioLog("game audio call: PlayOrimaSe complete");
+	if (trace) PikminPsp::audioLog("game audio call: PlayOrimaSe complete");
 }
 
 extern "C" void Jac_PlaySystemSe(s32 a0)

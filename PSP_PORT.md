@@ -996,3 +996,170 @@ lookup curves and restoration of ordinary draws. Retail `white1.mod` through
 `white4.mod` replay their authored sampler/stage order across red/yellow/blue
 variants; steady frames require no geometry rebuilds or texture misses. Visual
 appearance and FPS still need confirmation with the rebuilt EBOOT on PSP.
+
+### Cached temporary vertices and Media Engine audio work
+
+The October 11 capture identifies CPU rendering/submission and audio as the
+remaining limits: slow gameplay windows show about 51–65 ms main CPU and
+22–29 ms audio CPU per frame, with negligible final GPU waits. Texture and
+mesh caches mostly hit. Temporary vertices previously came from
+[`sceGuGetMemory`](https://github.com/pspdev/pspsdk/blob/master/src/gu/sceGuGetMemory.c),
+which uses the SDK's uncached command-list allocation and updates the GE stall
+address. Animated UVs and immediate quads now use a separate cached arena.
+Each allocation owns whole cache lines; its bytes are written back before
+the next draw publication or list finish. Arena reuse waits for GPU completion.
+
+Temporary draws share the existing 16-draw publication cadence with persistent
+meshes. Unknown external vertex buffers retain the immediate SDK path; movie
+overlays publish prior temporary data before their own SDK allocations. The
+PSP path copies the six prepared draw words directly through the exported
+PSPSDK `gu_list` cursor and uploads rigid matrices as 13 packed GE words,
+avoiding repeated SDK calls and the intermediate 4-by-4 matrix. The cursor's
+three-field ABI is checked against this SDK and
+[`guInternal.h`](https://github.com/pspdev/pspsdk/blob/master/src/gu/guInternal.h);
+changing SDK internals requires rechecking this bridge.
+
+The first hardware trial improved some areas but caused dialogue texture
+thrashing: one window reported 386.60 ms texture work, 26.5 misses and 26.6
+evictions per frame. That trial added a 2 MiB arena without reducing command
+storage, squeezing the game heap. The corrected allocation uses **1536 KiB
+vertices plus 512 KiB commands**, preserving the previous **2 MiB total static
+GU budget**. Allocation failure also reclaims mesh buffers unused for at least
+20 completed GPU epochs before evicting textures. Recently used and GPU-pinned
+geometry stays protected. This targets old title/cutscene cache storage when
+the dialogue font and gameplay textures need to coexist.
+
+Audio remains on the Media Engine. Volume ramps now accumulate integer
+quotients/remainders rather than divide twice per output sample, with identical
+sample values. Adjacent AFC blocks reuse acquired 64-byte cache lines; a reset
+invalidates the window for reused wave addresses. Idle mailbox polling reads
+once per iteration and uses a longer register-only backoff to reduce RAM
+contention. Sequencer cadence and audio output format are unchanged.
+
+Native sanitizer checks cover mixed draw batches, final partial publication,
+arena exhaustion, byte lifetime, matrix word packing and stale-mesh reclamation
+under injected texture allocation failure. Retail title, Onion, Pikmin, pellet,
+map and transparent-effect checks remain in place. Audio checks compare 18,000
+ramp samples with the previous division and reduce AFC acquisitions from
+12,800 to 1,514 in the tested block/alignment cases, preserving sequence and
+CPU/ME stream ownership regressions. These reductions do not establish 25–30
+FPS on hardware.
+
+`transient_vertex_bytes`, `transient_kicks`, `transient_deferred_draws`,
+`transient_arena_splits` and `texture_mesh_reclaims` expose the new paths.
+The log also reports both GU capacities to distinguish the corrected build
+from the earlier dialogue regression. Recheck the first wake-up dialogue as
+well as steady title and gameplay FPS using the corrected EBOOT.
+
+### Native GE projection texture coordinates
+
+The corrected hardware trial restored dialogue but did not provide enough FPS
+improvement. Later gameplay windows still update roughly 17,000 texture-coordinate
+vertices per frame. Compatible rigid position-generated textures now use the
+GE's `GU_TEXTURE_MATRIX` / `GU_POSITION` mode with a live texture matrix, drawing
+immutable cached vertices instead of copying and regenerating their UVs.
+Position generation uses model-space vertices before the world transform.
+
+DGX projection textures load a 3x4 matrix but select GX's 2x4 generator. The
+GE matrix therefore retains the first two rows and forces q=1, matching GX's
+ignored third row. Affine 3x4 generators with constant q=1 or the CPU's zero-q
+case also qualify. Bone-weighted geometry, per-vertex texture-matrix selectors,
+normal-generated reflections, genuine projective division and 2D draws retain
+the established CPU path. Existing texture scales, material passes and cache
+storage remain intact; no additional vertex arena or pixel storage is allocated.
+
+Every ordinary submission restores explicit UV mapping. Material overlays
+restore the texture matrix and mapping mode, and movies explicitly select UV
+mapping before drawing. Native sanitizer checks compare 12,000 animated vertices
+against the CPU reference with zero geometry conversions, UV refreshes or
+temporary allocations on warm frames. They also cover nonzero matrix slots,
+ignored projection rows, zero-q handling, fallback coordinates, UI coordinates
+and overlay restoration. Matrices use the same native GE float precision as
+the existing position-matrix uploads.
+
+`gpu_position_texgen_draws` and `gpu_position_texgen_vertices` report this path;
+the vertex counter counts submitted indices, including repeated strip indices.
+Compare these with `mesh_uv_refreshes`, `mesh_uv_vertices`, `mesh_ms` and
+`main_cpu_ms` in a fresh capture. This targets gameplay projection work; title
+windows already had zero UV refreshes, so title FPS needs separate measurement.
+
+### Native GE animation of ordinary UV textures
+
+The position-only hardware trial showed no real gameplay FPS improvement.
+Its capture reports **zero** `gpu_position_texgen_draws`, while roughly 16,000
+vertices per frame still require CPU UV refreshes. The Practice and Forest
+materials include animated secondary TEX1 generators; most of their geometry
+has no per-vertex texture-matrix selector. Those ordinary UV generators now
+use `GU_TEXTURE_MATRIX` / `GU_UV` with their live authored matrix. This supports
+rigid and weighted geometry because the source UVs do not depend on bones.
+The GE's UV source and scale handling follow the projection cases in the
+[PPSSPP vertex shader generator](https://github.com/hrydgard/ppsspp/blob/master/GPU/Common/VertexShaderGenerator.cpp).
+
+Eligible mesh streams retain their original UVs in the existing vertex layout.
+Animation updates the GE matrix without copying the cached vertices. The
+existing auxiliary inputs remain available for projective and 2D fallback:
+raw streams always regenerate CPU UVs for those draws, even when their matrix
+matches the original cache key. The cache entry records which representation
+it owns, so computed coordinates cannot accidentally be transformed twice.
+Oversized lists that cannot retain fallback inputs keep the previous path.
+No additional vertex/pixel buffers or cache budget are introduced.
+
+Native checks compare 12,000 animated vertices across rigid/skinned geometry
+and two independent UV arrays, including live source edits, zero-q projective
+fallback, returning to affine matrices, texture disable and 2D/3D transitions.
+Retail map checks replay secondary TEX1 animation against the CPU reference
+using the actual Practice/Forest lists and arrays, while existing material,
+dialogue heap, particle, portrait and title checks remain enabled.
+
+`gpu_uv_texgen_draws` and `gpu_uv_texgen_vertices` count the new submissions.
+`cpu_uv_position_vertices`, `cpu_uv_normal_vertices` and
+`cpu_uv_texture_vertices` break down the remaining CPU refreshes. Use these
+with frame/CPU timing to verify path coverage and hardware FPS. Native replay
+results are correctness checks, not proof of reaching the 25–30 FPS target.
+
+The same capture's audio log repeatedly records Olimar sound calls, including
+footsteps. Each diagnostic opens, writes and closes `audio.log` on the Memory
+Stick; the completion line is written while the audio lock is held. These
+routine calls now trace only their first four invocations, as the Gsync wrapper
+already does. Sound calls still execute every time, and startup/error/scene
+diagnostics remain available.
+
+### Native GE reflection coordinates
+
+The UV offload capture reaches about 13.8 FPS during steady gameplay, with
+42.3 ms main CPU and 23.9 ms audio CPU per game frame. Roughly 6,663 vertices
+still refresh on CPU; all are normal-generated coordinates. Introductory
+scenes refresh about 12,830 normal-coordinate vertices per frame.
+
+Eligible rigid reflection/highlight meshes now carry float normals in the GU
+vertex stream and use `GU_TEXTURE_MATRIX` / `GU_NORMAL`, retaining their exact
+authored normal magnitude. A rigid draw can select its texture matrix from its
+position-matrix slot, as the secondary reflection/specular passes already do.
+The GE generator consumes model-space normals before the world transform.
+Weighted meshes and per-vertex texture-matrix selectors retain CPU generation
+because GE bone transforms would otherwise rotate their normals again.
+
+The 36-byte native vertex replaces a 24-byte ordinary vertex plus a 16-byte
+auxiliary coordinate input. Thus each eligible cached vertex **saves four
+bytes**, without an additional arena or larger cache budget. CPU fallback
+reads the embedded normals and produces ordinary 24-byte temporary vertices
+for projective, untextured and 2D draws. Original cached geometry and normals
+remain immutable until GPU completion. Oversized native streams retain the
+previous layout if it fits the arena.
+
+Native sanitizer checks compare 12,000 animated vertices using NRM/NBT,
+non-unit and zero normals, nonzero rigid matrix slots, changing q, source
+edits and 2D/texturing transitions. Retail reflection replays compare opening,
+title, map, Onion, Pikmin and pellet lists against CPU coordinates, with zero
+warm-frame vertex copies on eligible lists; established material and dialogue
+heap checks also pass. `gpu_normal_texgen_draws` and
+`gpu_normal_texgen_vertices` expose the new path. Compare these with
+`cpu_uv_normal_vertices`, `mesh_ms` and CPU/FPS measurements on hardware.
+
+Audio decode and mixing already run on the ME. The capture's estimated
+sequence/channel scopes account for much of the remaining Allegrex audio
+work; these callbacks manage game-visible voice lifetimes and cannot simply
+be moved to the bare-metal ME. A new function profile is needed before
+choosing changes to that control path. The existing September profile predates
+the current renderer, transport and interrupt optimizations. Hardware testing
+is still required to establish FPS and confirm reflections in this build.

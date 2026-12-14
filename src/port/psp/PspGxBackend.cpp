@@ -15,6 +15,28 @@
 #include <string.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <algorithm>
+
+#if defined(__mips__)
+// PSPSDK's exported list cursor, verified against guInternal.h and this
+// SDK's sceGuSendCommandi. Keep its three-field ABI local to this backend.
+struct PspGuDisplayList { u32* start; u32* current; int parentContext; };
+static_assert(sizeof(PspGuDisplayList) == 12, "PSPSDK display-list ABI");
+extern "C" PspGuDisplayList* gu_list;
+extern "C" int ge_list_executed[];
+#endif
+
+#if defined(PIKMIN_PSP_REMOTE)
+// Measurement switches poked by tools/psp_hw (see `psphw.py flags`).
+// 1: hold GE submission until present, so CPU and GE never share the bus.
+// 2: drop primitives while keeping all CPU work. 4: silence the audio thread.
+// 8: scissor to 8x8 pixels (GE vertex cost only). 16: untextured (no texel fetch).
+// 32: no combiner ramps.
+extern "C" { __attribute__((used)) volatile u32 gPspRemoteFlags; }
+#define REMOTE_FLAG(bit) (gPspRemoteFlags & (bit))
+#else
+#define REMOTE_FLAG(bit) 0
+#endif
 
 namespace {
 
@@ -26,14 +48,6 @@ struct PspGxVertex {
 	f32 y;
 	f32 z;
 };
-
-struct PspGxSkinnedVertex {
-	// GX matrix selectors use exactly one bone per converted vertex. PSP
-	// unsigned byte weights encode 0/1 exactly as 0/128; no quantization.
-	u8 weights[8];
-	PspGxVertex vertex;
-};
-static_assert(sizeof(PspGxSkinnedVertex) == 32, "Packed PSP weighted vertex layout");
 
 struct PspGxAttribute {
 	GXAttrType source;
@@ -48,9 +62,18 @@ struct GuRasterState {
 	u32 knownEnables, enables, knownValues;
 	u32 depthMask[1], depthFunction[1], frontFace[1], blend[5], alpha[3], pixelMask[1];
 	u32 textureFunction[2], textureEnvironment[1];
+	u32 textureMapping[2];
+	Mtx textureGenerationMatrix;
+	u32 materialColour[1];
+	u32 texture[4], clut[1];
 };
 
-struct MaterialStage { u8 colour[4], op, bias, scale, output, texCoord, channel; u16 texMap; bool ordered; };
+struct MaterialStage {
+	u8 colour[4], op, bias, scale, output, texCoord, channel;
+	u8 alpha[4], alphaOp, alphaBias, alphaScale, alphaOutput;
+	u16 texMap; bool ordered;
+};
+struct TevRegister { s16 channel[4]; };
 struct MaterialTexGen { GXTexGenType type; GXTexGenSrc source; u32 matrix; };
 struct MaterialTexture { GXTexObjPriv object; bool valid; };
 
@@ -78,7 +101,8 @@ struct PspGxState {
 	u8 tevStageCount;
 	u16 registerAlphaStages;
 	GXColor konstColours[4];
-	u8 konstAlphaSelectors[16];
+	u8 konstAlphaSelectors[16], konstColourSelectors[16];
+	TevRegister tevRegisters[4]; // PREV, C0, C1, C2.
 	MaterialStage stages[16];
 	MaterialTexGen texGens[8];
 	MaterialTexture textures[8];
@@ -86,6 +110,10 @@ struct PspGxState {
 	u8 materialTexCoord;
 	u32 materialPassColour;
 	bool normalTextureByPosition;
+	bool overlayOrdered;
+	bool lightingActive;
+	bool viewPlanesValid;
+	f32 viewPlanes[5][4];
 	bool specularEnabled, specularLightLoaded;
 	GXLightObjPriv specularLight;
 	GXColor specularMaterial;
@@ -113,31 +141,15 @@ struct PspGxState {
 	u32 drawBufferOffset;
 };
 
-struct PspGxTexture {
-	const void* source;
-	u16 sourceWidth;
-	u16 sourceHeight;
-	u16 activeWidth;
-	u16 activeHeight;
-	u16 storageWidth;
-	u16 storageHeight;
-	GXTexFmt format;
-	u16* pixels;
-	u32 byteCount;
-	u32 lastUse;
-	u32 nativeFormat;
-	u64 gpuEpoch;
-};
-
 PspGxState sState;
 GXFifoObj sFifo;
-// Match the proven OOT PSP backend's 2 MiB direct-list budget.  Transient
-// vertices returned by sceGuGetMemory live inside this same buffer.
-u32 sGxDisplayList[262144 * 2] __attribute__((aligned(64)));
-PspGxTexture sTextureCache[256];
-PspGxTexture* sBoundTexture;
-u32 sTextureCacheBytes;
-u32 sTextureUseCounter;
+// Commands remain in the SDK's uncached direct list. CPU-generated vertices
+// use a separate cached arena, published before the next GE stall update.
+u32 sGxDisplayList[131072] __attribute__((aligned(64)));
+alignas(64) u8 sTransientVertices[1536 * 1024];
+static_assert(sizeof(sGxDisplayList)+sizeof(sTransientVertices) == 2*1024*1024, "Keep the previous GU memory budget");
+u32 sTransientUsed, sTransientPublished;
+u32 sMeshCacheBytes;
 u32 sDebugFrameCount;
 u32 sDebugDrawCalls;
 u32 sDebugVertexCount;
@@ -150,26 +162,46 @@ u64 sMeshCacheEpoch = 1;
 u32 sCachedDrawBatch;
 u32 sMeshTimingSequence;
 const u32 kMeshTimingInterval = 16;
-void meshCacheGpuIdle() { ++sMeshCacheEpoch; sCachedDrawBatch = 0; }
+void meshCacheGpuIdle() { ++sMeshCacheEpoch; sCachedDrawBatch = 0; sTransientUsed = sTransientPublished = 0; }
+
+void publishTransientVertices()
+{
+	if (sTransientUsed == sTransientPublished) return;
+	sceKernelDcacheWritebackRange(sTransientVertices + sTransientPublished, sTransientUsed - sTransientPublished);
+	sTransientPublished = sTransientUsed;
+}
+
+int finishGuList() { publishTransientVertices(); return sceGuFinish(); }
+
+template <u32 Count> void emitGuWords(const u32* commands)
+{
+#if defined(__mips__)
+	u32* output = gu_list->current;
+	for (u32 i = 0; i < Count; ++i) output[i] = commands[i];
+	gu_list->current = output+Count;
+#else
+	for (u32 i = 0; i < Count; ++i) sceGuSendCommandi(commands[i] >> 24, commands[i] & 0x00ffffff);
+#endif
+}
 
 struct FrameTimings {
 	u32 start, frames;
 	u64 presentWait, listWait, copyTime, draws, vertices, copies, splits;
-	u64 cachedDrawKicks, deferredCachedDraws;
+	u64 kicks, culledVertices;
 	u64 rasterChanges, rasterReuses;
 	u64 meshTimingSamples;
 	u64 modelMatrixUploads;
-	u64 decodedVertices, skinnedVertices, fallbackLists, textureMisses, meshCacheHits, cachedVertices, meshCacheValidation, arrayValidation;
-	u64 weldedVerticesSaved;
+	u64 decodedVertices, skinnedVertices, fallbackLists, textureMisses, meshCacheHits, cachedVertices, meshCacheValidation;
 	u64 textureFailures, textureMemoryEvictions, textureSyncs;
 	u64 compressedTextureUploads, textureDecodedPixels;
 	u64 secondaryTextureDraws, specularDraws;
-	u64 meshMissAbsent, meshMissState, meshMissSource, meshStoreFailures, meshEvictions;
+	u64 transientBytes, transientArenaSplits, textureMeshReclaims;
+	u64 meshMissAbsent, meshMissState, meshStoreFailures, meshEvictions;
 	u64 texCoordRefreshes, texCoordRefreshVertices;
-	u64 meshKeyBuilds;
-	u64 compiledMeshDraws;
+	u64 positionTexGenDraws, positionTexGenVertices;
+	u64 uvTexGenDraws, uvTexGenVertices, cpuUvVertices[3];
+	u64 normalTexGenDraws, normalTexGenVertices;
 	u32 pacingBypasses;
-	u64 stripDraws, stripIndicesSaved;
 	u64 meshMemoryEvictions;
 	bool wroteHeader;
 };
@@ -237,6 +269,22 @@ void setGuTextureEnvironment(u32 colour) {
 	if (guValuesChanged(sState.raster.textureEnvironment, values, 128)) sceGuTexEnvColor(colour);
 }
 
+void setGuTextureMapping(int mode, int source) {
+	const u32 values[] = {u32(mode), u32(source)};
+	if (guValuesChanged(sState.raster.textureMapping, values, 256)) {
+		sceGuTexMapMode(mode, 0, 0);
+		sceGuTexProjMapMode(source);
+	}
+}
+void setGuTextureGenerationMatrix(const Mtx matrix);
+// Colour for geometry without vertex colours.
+void setGuMaterialColour(u32 colour) {
+	const u32 values[] = {colour};
+	if (guValuesChanged(sState.raster.materialColour, values, 1024)) sceGuMaterial(GU_AMBIENT, colour);
+}
+
+#include "PspGxRamp.inl"
+
 bool paletteMaterial()
 {
 	// Pellet/Posy base color is C0*(1-TEXC)+TEXC; the last stage
@@ -262,8 +310,12 @@ u32 palettePrimaryColour()
 	return GU_RGBA(MAX(0, MIN(255, colour.r)), MAX(0, MIN(255, colour.g)), MAX(0, MIN(255, colour.b)), alpha);
 }
 
-bool materialColourOverride() { return sState.materialPass || paletteMaterial(); }
-u32 materialPrimaryColour() { return sState.materialPass ? sState.materialPassColour : palettePrimaryColour(); }
+bool materialColourOverride() { return sState.materialPass || paletteMaterial() || rampMaterial(); }
+u32 materialPrimaryColour()
+{
+	if (sState.materialPass) return sState.materialPassColour;
+	return paletteMaterial() ? palettePrimaryColour() : rampPrimaryColour(sState.currentColour);
+}
 
 GXAttr meshUvAttribute() {
 	return sState.texSource >= GX_TG_TEX0 && sState.texSource <= GX_TG_TEX7
@@ -338,6 +390,9 @@ void restoreMaterialRaster(const GuRasterState& saved)
 	if (saved.knownValues & 32) setGuPixelMask(saved.pixelMask[0]);
 	if (saved.knownValues & 64) setGuTextureFunction(saved.textureFunction[0], saved.textureFunction[1]);
 	if (saved.knownValues & 128) setGuTextureEnvironment(saved.textureEnvironment[0]);
+	if (saved.knownValues & 256) setGuTextureMapping(saved.textureMapping[0], saved.textureMapping[1]);
+	if (saved.knownValues & 512) setGuTextureGenerationMatrix(saved.textureGenerationMatrix);
+	if (saved.knownValues & 1024) setGuMaterialColour(saved.materialColour[0]);
 }
 
 void prepareMaterialOverlay(const GuRasterState& base, u8 pass)
@@ -366,6 +421,7 @@ void snapshotPerformanceCounters()
 	sPreviousAudioCpu = PikminPsp::performanceThreadMicroseconds(true);
 }
 
+void textureCacheUsage(u32& count, u32& bytes);
 void recordFrameTimings()
 {
 	sTimings.draws += sDebugDrawCalls;
@@ -388,25 +444,20 @@ void recordFrameTimings()
 #else
 				fputs("Build: standard (no LTO).\n", file);
 #endif
-				fputs("Mesh cache: live-state validation, compact lookup tags, rigid/skinned buffers and animated UV refresh. GPU: inline compiled mesh words, batched cached-draw kicks, matrix reuse and swizzled textures. Audio: sampled detail timing, active-voice jobs and ME idle backoff.\nAverages over 120 frames. CPU columns are thread runtime; other times are overlapping wall-time scopes, not additive. Render includes mesh and texture work. Audio work includes lock/ME waits, excludes hardware output wait. submitted_indices includes reused vertices.\nmesh_ms and cache_validate_ms are estimates: one in 16 list calls is timed, with duration scaled by 16 and the sampling phase rotated each frame. Frame/render/CPU times and geometry/cache counters remain exact.\n", file);
-				fputs("audio_sequence_ms, audio_channels_ms, audio_stream_ms, audio_mix_ms and audio_movie_ms are estimates: one rotating tick per eight is timed. Audio work/lock/ME-wait and thread CPU times remain exact.\n", file);
-				fputs("Presentation: triple-buffered 480x272 RGBA8888; GPU completion before pacing, no extra refresh wait for late frames. Animated UV refresh copies geometry and generates coordinates in one pass.\n", file);
-				fputs("Geometry: joined native GE triangle strips when cheaper than triangle expansion; exact unsigned-byte bone weights; idle mesh reclamation on heap pressure.\n", file);
-				fputs("Vertices: identical FIFO inputs shared across primitives; original primitive winding/degenerates and animated UV inputs preserved.\n", file);
-				fputs("Textures: 256 cache entries; eligible CMPR uploads use native GE DXT1, oversized CMPR retains sampled 4444 conversion with one palette decode per block.\n", file);
+				fputs("Averages over 120 frames. CPU columns are thread runtime; other times are overlapping wall-time scopes, not additive. Render includes mesh and texture work. Audio work includes lock/ME waits, excludes hardware output wait.\nmesh_ms and cache_validate_ms are estimates: one in 16 list calls is timed and scaled. The audio_*_ms stage columns sample one tick in eight.\nsubmitted_indices counts vertices sent to the GE; culled_vertices were rejected against the view first.\n", file);
 			}
 			fprintf(file, "frame=%u fps=%.2f frame_ms=%.2f present_wait_ms=%.2f list_wait_ms=%.2f copy_ms=%.2f draws=%.1f submitted_indices=%.1f copies=%.1f splits=%.1f\n",
 			        (unsigned)sDebugFrameCount, elapsed ? 120000000.0 / elapsed : 0.0, elapsed / 120000.0,
 			        sTimings.presentWait / 120000.0, sTimings.listWait / 120000.0, sTimings.copyTime / 120000.0,
 			        sTimings.draws / 120.0, sTimings.vertices / 120.0, sTimings.copies / 120.0, sTimings.splits / 120.0);
-			fprintf(file, "  main_cpu_ms=%.2f audio_cpu_ms=%.2f render_ms=%.2f mesh_ms=%.2f texture_ms=%.2f pacing_ms=%.2f audio_work_ms=%.2f audio_lock_ms=%.2f decoded_vertices=%.1f skinned_vertices=%.1f fallback_lists=%.1f texture_misses=%.1f mesh_cache_hits=%.1f cached_vertices=%.1f cache_validate_ms=%.2f array_validate_ms=%.2f\n",
+			fprintf(file, "  main_cpu_ms=%.2f audio_cpu_ms=%.2f render_ms=%.2f mesh_ms=%.2f texture_ms=%.2f pacing_ms=%.2f audio_work_ms=%.2f audio_lock_ms=%.2f decoded_vertices=%.1f skinned_vertices=%.1f fallback_lists=%.1f texture_misses=%.1f mesh_cache_hits=%.1f cached_vertices=%.1f cache_validate_ms=%.2f\n",
 			        mainCpu / 120000.0, audioCpu / 120000.0,
 			        metrics[PikminPsp::PerformanceRender] / 120000.0, metrics[PikminPsp::PerformanceMesh] / 120000.0,
 			        metrics[PikminPsp::PerformanceTexture] / 120000.0, metrics[PikminPsp::PerformancePacing] / 120000.0,
 			        metrics[PikminPsp::PerformanceAudioWork] / 120000.0, metrics[PikminPsp::PerformanceAudioLock] / 120000.0,
 			        sTimings.decodedVertices / 120.0, sTimings.skinnedVertices / 120.0,
 			        sTimings.fallbackLists / 120.0, sTimings.textureMisses / 120.0,
-			        sTimings.meshCacheHits / 120.0, sTimings.cachedVertices / 120.0, sTimings.meshCacheValidation / 120000.0, sTimings.arrayValidation / 120000.0);
+			        sTimings.meshCacheHits / 120.0, sTimings.cachedVertices / 120.0, sTimings.meshCacheValidation / 120000.0);
 			fprintf(file, "  audio_sequence_ms=%.2f audio_channels_ms=%.2f audio_stream_ms=%.2f audio_mix_ms=%.2f audio_me_wait_ms=%.2f audio_movie_ms=%.2f\n",
 			        metrics[PikminPsp::PerformanceAudioSequence] / 120000.0,
 			        metrics[PikminPsp::PerformanceAudioChannels] / 120000.0,
@@ -414,8 +465,8 @@ void recordFrameTimings()
 			        metrics[PikminPsp::PerformanceAudioMix] / 120000.0,
 			        metrics[PikminPsp::PerformanceAudioMeWait] / 120000.0,
 			        metrics[PikminPsp::PerformanceAudioMovie] / 120000.0);
-			fprintf(file, "  gpu_cached_kicks=%.1f gpu_deferred_draws=%.1f\n",
-			        sTimings.cachedDrawKicks / 120.0, sTimings.deferredCachedDraws / 120.0);
+			fprintf(file, "  gpu_kicks=%.1f culled_vertices=%.1f mesh_cache_bytes=%u\n",
+			        sTimings.kicks / 120.0, sTimings.culledVertices / 120.0, sMeshCacheBytes);
 			fprintf(file, "  gpu_state_changes=%.1f gpu_state_reuses=%.1f\n",
 			        sTimings.rasterChanges / 120.0, sTimings.rasterReuses / 120.0);
 			fprintf(file, "  mesh_timing_samples=%.1f mesh_timing_interval=%u\n",
@@ -423,28 +474,34 @@ void recordFrameTimings()
 			fprintf(file, "  gpu_model_uploads=%.1f\n", sTimings.modelMatrixUploads / 120.0);
 			fprintf(file, "  mesh_uv_refreshes=%.1f mesh_uv_vertices=%.1f\n",
 			        sTimings.texCoordRefreshes / 120.0, sTimings.texCoordRefreshVertices / 120.0);
-			fprintf(file, "  mesh_key_builds=%.1f\n", sTimings.meshKeyBuilds / 120.0);
-			fprintf(file, "  gpu_compiled_mesh_draws=%.1f\n", sTimings.compiledMeshDraws / 120.0);
+			fprintf(file, "  gpu_position_texgen_draws=%.1f gpu_position_texgen_vertices=%.1f\n",
+			        sTimings.positionTexGenDraws / 120.0, sTimings.positionTexGenVertices / 120.0);
+			fprintf(file, "  gpu_uv_texgen_draws=%.1f gpu_uv_texgen_vertices=%.1f cpu_uv_position_vertices=%.1f cpu_uv_normal_vertices=%.1f cpu_uv_texture_vertices=%.1f\n",
+			        sTimings.uvTexGenDraws / 120.0, sTimings.uvTexGenVertices / 120.0,
+			        sTimings.cpuUvVertices[0] / 120.0, sTimings.cpuUvVertices[1] / 120.0, sTimings.cpuUvVertices[2] / 120.0);
+			fprintf(file, "  gpu_normal_texgen_draws=%.1f gpu_normal_texgen_vertices=%.1f\n",
+			        sTimings.normalTexGenDraws / 120.0, sTimings.normalTexGenVertices / 120.0);
 			fprintf(file, "  pacing_bypass_frames=%u\n", sTimings.pacingBypasses);
-			fprintf(file, "  mesh_strip_draws=%.1f mesh_strip_indices_saved=%.1f\n",
-			        sTimings.stripDraws / 120.0, sTimings.stripIndicesSaved / 120.0);
 			fprintf(file, "  mesh_memory_evictions=%.1f\n", sTimings.meshMemoryEvictions / 120.0);
-			fprintf(file, "  mesh_welded_vertices_saved=%.1f\n", sTimings.weldedVerticesSaved / 120.0);
-			u32 residentTextures = 0;
-			for (const auto& texture : sTextureCache) if (texture.pixels) ++residentTextures;
+			u32 residentTextures, textureBytes;
+			textureCacheUsage(residentTextures, textureBytes);
 			fprintf(file, "  texture_failures=%.1f texture_memory_evictions=%.1f texture_syncs=%.1f texture_cache_bytes=%u texture_cache_entries=%u\n",
 			        sTimings.textureFailures / 120.0, sTimings.textureMemoryEvictions / 120.0,
-			        sTimings.textureSyncs / 120.0, sTextureCacheBytes, residentTextures);
+			        sTimings.textureSyncs / 120.0, textureBytes, residentTextures);
 			fprintf(file, "  texture_compressed_uploads=%.1f texture_decoded_pixels=%.1f\n",
 			        sTimings.compressedTextureUploads / 120.0, sTimings.textureDecodedPixels / 120.0);
 			fprintf(file, "  secondary_texture_draws=%.1f specular_draws=%.1f\n",
 			        sTimings.secondaryTextureDraws / 120.0, sTimings.specularDraws / 120.0);
+			fprintf(file, "  transient_vertex_bytes=%.1f transient_arena_splits=%.1f\n",
+			        sTimings.transientBytes / 120.0, sTimings.transientArenaSplits / 120.0);
+			fprintf(file, "  texture_mesh_reclaims=%.1f gu_command_capacity=%u transient_vertex_capacity=%u\n",
+			        sTimings.textureMeshReclaims / 120.0, unsigned(sizeof(sGxDisplayList)), unsigned(sizeof(sTransientVertices)));
 			fprintf(file, "  movie_decode_ms=%.2f movie_convert_ms=%.2f movie_publish_ms=%.2f\n",
 			        metrics[PikminPsp::PerformanceMovieDecode] / 120000.0,
 			        metrics[PikminPsp::PerformanceMovieConvert] / 120000.0,
 			        metrics[PikminPsp::PerformanceMoviePublish] / 120000.0);
-			fprintf(file, "  mesh_miss_absent=%.1f mesh_miss_state=%.1f mesh_miss_source=%.1f mesh_store_failures=%.1f mesh_evictions=%.1f\n",
-			        sTimings.meshMissAbsent / 120.0, sTimings.meshMissState / 120.0, sTimings.meshMissSource / 120.0,
+			fprintf(file, "  mesh_miss_absent=%.1f mesh_miss_state=%.1f mesh_store_failures=%.1f mesh_evictions=%.1f\n",
+			        sTimings.meshMissAbsent / 120.0, sTimings.meshMissState / 120.0,
 			        sTimings.meshStoreFailures / 120.0, sTimings.meshEvictions / 120.0);
 			fclose(file);
 			sTimings.wroteHeader = true;
@@ -475,6 +532,7 @@ void swapTripleBuffers(void** display, void** render)
 	sSpareFrameBuffer = *display;
 	*display = finished;
 }
+const f32 kTextureLevelBias = -0.5f;
 const u32 kTextureCacheLimit = 8 * 1024 * 1024;
 const u32 kDisplayListCommandReserve = 4096;
 
@@ -596,191 +654,7 @@ u16 nextPowerOfTwo(u16 value)
 	return result;
 }
 
-void releaseTexture(PspGxTexture& texture)
-{
-	if (sBoundTexture == &texture) sBoundTexture = nullptr;
-	if (texture.pixels) {
-		free(texture.pixels);
-		sTextureCacheBytes -= texture.byteCount;
-	}
-	memset(&texture, 0, sizeof(texture));
-}
-
-PspGxTexture* leastRecentlyUsedTexture()
-{
-	PspGxTexture* result = nullptr;
-	for (u32 i = 0; i < ARRAY_SIZE(sTextureCache); ++i) {
-		if (!sTextureCache[i].pixels) return &sTextureCache[i];
-		if (sTextureCache[i].gpuEpoch == sMeshCacheEpoch) continue;
-		if (!result || sTextureCache[i].lastUse < result->lastUse) result = &sTextureCache[i];
-	}
-	return result;
-}
-
-PspGxTexture* oldestResidentTexture()
-{
-	PspGxTexture* result = nullptr;
-	for (u32 i = 0; i < ARRAY_SIZE(sTextureCache); ++i) {
-		if (!sTextureCache[i].pixels) continue;
-		if (sTextureCache[i].gpuEpoch == sMeshCacheEpoch) continue;
-		if (!result || sTextureCache[i].lastUse < result->lastUse) result = &sTextureCache[i];
-	}
-	return result;
-}
-
-// Finish only when texture pressure leaves no safe victim. Already queued
-// draws must complete before their texels can be freed/reused. GU state and
-// the current render target persist when the direct list is restarted.
-bool finishTextureUses()
-{
-	if (!sState.listOpen) return false;
-	u32 start = sceKernelGetSystemTimeLow();
-	sceGuFinish(); sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
-	meshCacheGpuIdle();
-	sTimings.listWait += (u32)(sceKernelGetSystemTimeLow() - start);
-	++sTimings.splits; ++sTimings.textureSyncs;
-	sceGuStart(GU_DIRECT, sGxDisplayList);
-	return true;
-}
-
-// GE swizzling groups 16 bytes by eight rows. Keep tiny images linear so
-// texture dimensions, UV scales, and wrap behavior remain unchanged.
-bool textureSwizzled(u32 width, u32 height) { return width >= 8 && height >= 8; }
-
-u32 texturePixelOffset(u32 x, u32 y, u32 width, u32 height)
-{
-	if (!textureSwizzled(width, height)) return y * width + x;
-	return (y >> 3) * width * 8 + (x >> 3) * 64 + (y & 7) * 8 + (x & 7);
-}
-
-// GX CMPR and GE DXT1 contain the same RGB565 endpoints and two-bit
-// selectors. Rearrange blocks/bytes without expanding texels on the CPU.
-// PSP stores selectors first, low bits first, then little-endian endpoints.
-// Oversized images still use the existing sampled conversion below.
-void convertCmprBlocks(u8* output, const u8* input, u32 width, u32 height, u32 storageWidth, u32 storageHeight)
-{
-	for (u32 y = 0; y < storageHeight; y += 4) for (u32 x = 0; x < storageWidth; x += 4) {
-		u8* block = output + (y/4 * (storageWidth/4) + x/4) * 8;
-		if (x >= width || y >= height) {
-			memset(block, 0xff, 4); memset(block + 4, 0, 4); // Transparent padding.
-			continue;
-		}
-		const u8* source = input + (y/8 * ((width+7)/8) + x/8) * 32
-		    + ((y%8)/4 * 2 + (x%8)/4) * 8;
-		for (u32 row = 0; row < 4; ++row) {
-			u32 selectors = source[4 + row];
-			block[row] = ((selectors & 0xc0) >> 6) | ((selectors & 0x30) >> 2)
-			    | ((selectors & 0x0c) << 2) | ((selectors & 0x03) << 6);
-		}
-		block[4] = source[1]; block[5] = source[0];
-		block[6] = source[3]; block[7] = source[2];
-	}
-}
-
-void convertSampledCmpr(u16* output, const u8* input, u32 width, u32 activeWidth, u32 activeHeight,
-                        u32 storageWidth, u32 storageHeight, u32 step)
-{
-	// Decode endpoints once per source block, instead of once per sampled
-	// texel. Keep the existing nearest sampling and 4444 rounding exactly.
-	u32 blockPixels = 4 / step;
-	for (u32 y = 0; y < activeHeight; y += blockPixels) for (u32 x = 0; x < activeWidth; x += blockPixels) {
-		u32 sx = x * step, sy = y * step;
-		const u8* source = input + (sy/8 * ((width+7)/8) + sx/8) * 32
-		    + ((sy%8)/4 * 2 + (sx%8)/4) * 8;
-		u32 palette[4]; decodeCmprPalette(source, palette);
-		u16 packed[4];
-		for (u32 i = 0; i < 4; ++i) {
-			u32 c = palette[i]; packed[i] = rgbaTo4444(c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24);
-		}
-		for (u32 row = 0; row < blockPixels && y + row < activeHeight; ++row) {
-			u32 selectors = source[4 + row * step];
-			for (u32 column = 0; column < blockPixels && x + column < activeWidth; ++column)
-				output[texturePixelOffset(x+column, y+row, storageWidth, storageHeight)]
-				    = packed[(selectors >> (6-column*step*2)) & 3];
-		}
-	}
-}
-
-PspGxTexture* convertTexture(const void* source, u16 width, u16 height, GXTexFmt format)
-{
-	if (!source || !width || !height) return nullptr;
-	for (u32 i = 0; i < ARRAY_SIZE(sTextureCache); ++i) {
-		PspGxTexture& texture = sTextureCache[i];
-		if (texture.pixels && texture.source == source && texture.sourceWidth == width && texture.sourceHeight == height
-		    && texture.format == format) {
-			texture.lastUse = ++sTextureUseCounter;
-			return &texture;
-		}
-	}
-
-	++sTimings.textureMisses;
-	u32 sampleStep = 1;
-	while ((width + sampleStep - 1) / sampleStep > 512 || (height + sampleStep - 1) / sampleStep > 512) sampleStep <<= 1;
-	u16 activeWidth = (width + sampleStep - 1) / sampleStep;
-	u16 activeHeight = (height + sampleStep - 1) / sampleStep;
-	u16 storageWidth = nextPowerOfTwo(activeWidth);
-	u16 storageHeight = nextPowerOfTwo(activeHeight);
-	const bool compressed = format == GX_TF_CMPR && sampleStep == 1
-	    && width >= 8 && height >= 8 && !(width & 3) && !(height & 3);
-	u32 byteCount = (u32)storageWidth * storageHeight * (compressed ? 1 : 4) / 2;
-	if (byteCount > kTextureCacheLimit) return nullptr;
-	while (sTextureCacheBytes + byteCount > kTextureCacheLimit) {
-		PspGxTexture* victim = oldestResidentTexture();
-		if (!victim && finishTextureUses()) victim = oldestResidentTexture();
-		if (!victim) return nullptr;
-		releaseTexture(*victim);
-	}
-	PspGxTexture* texture = leastRecentlyUsedTexture();
-	if (!texture && finishTextureUses()) texture = leastRecentlyUsedTexture();
-	if (!texture) return nullptr;
-	if (texture->pixels) releaseTexture(*texture);
-
-	u16* pixels = static_cast<u16*>(memalign(16, byteCount));
-	// The game heap can run out before this cache reaches its own budget.
-	// Release old scene textures and retry, while preserving queued GE reads.
-	while (!pixels) {
-		PspGxTexture* victim = oldestResidentTexture();
-		if (!victim && finishTextureUses()) victim = oldestResidentTexture();
-		if (!victim) break;
-		releaseTexture(*victim); ++sTimings.textureMemoryEvictions;
-		pixels = static_cast<u16*>(memalign(16, byteCount));
-	}
-	if (!pixels) return nullptr;
-	memset(pixels, 0, byteCount);
-	const u8* input = static_cast<const u8*>(source);
-	if (compressed) {
-		convertCmprBlocks(reinterpret_cast<u8*>(pixels), input, width, height, storageWidth, storageHeight);
-		++sTimings.compressedTextureUploads;
-	} else if (format == GX_TF_CMPR && sampleStep <= 4) {
-		convertSampledCmpr(pixels, input, width, activeWidth, activeHeight, storageWidth, storageHeight, sampleStep);
-		sTimings.textureDecodedPixels += (u32)activeWidth * activeHeight;
-	} else {
-		sTimings.textureDecodedPixels += (u32)activeWidth * activeHeight;
-		for (u32 y = 0; y < activeHeight; ++y) {
-			for (u32 x = 0; x < activeWidth; ++x) {
-				u32 colour = decodeTexturePixel(input, width, format, MIN(x * sampleStep, (u32)width - 1),
-				                                MIN(y * sampleStep, (u32)height - 1));
-				pixels[texturePixelOffset(x, y, storageWidth, storageHeight)] = rgbaTo4444(colour & 0xff, (colour >> 8) & 0xff, (colour >> 16) & 0xff,
-				                                                 colour >> 24);
-			}
-		}
-	}
-	sceKernelDcacheWritebackRange(pixels, byteCount);
-	texture->source = source;
-	texture->sourceWidth = width;
-	texture->sourceHeight = height;
-	texture->activeWidth = activeWidth;
-	texture->activeHeight = activeHeight;
-	texture->storageWidth = storageWidth;
-	texture->storageHeight = storageHeight;
-	texture->format = format;
-	texture->nativeFormat = compressed ? GU_PSM_DXT1 : GU_PSM_4444;
-	texture->pixels = pixels;
-	texture->byteCount = byteCount;
-	texture->lastUse = ++sTextureUseCounter;
-	sTextureCacheBytes += byteCount;
-	return texture;
-}
+#include "PspGxTexture.inl"
 
 PspGxVertex* currentVertex()
 {
@@ -1029,63 +903,114 @@ ScePspFMatrix4 identityMatrix()
 	return result;
 }
 
-// Match PSPSDK sceGuDrawArray's command encoding, but defer its
-// sceGeListUpdateStallAddr syscall. Only persistent, GPU-pinned cache buffers
-// use this path. Every sixteenth draw uses the SDK to publish the whole batch;
-// ordinary draws and sceGuFinish also publish all preceding commands.
-void queueCachedDraw(const void* vertices, u32 count, int primitive, const u16* indices, int format)
+void setGuTextureGenerationMatrix(const Mtx matrix)
 {
-	enum { VertexAddress = 0x01, IndexAddress = 0x02, Primitive = 0x04, BaseAddress = 0x10, VertexType = 0x12 };
-	sceGuSendCommandi(VertexType, format);
-	uintptr_t address = reinterpret_cast<uintptr_t>(indices);
-	sceGuSendCommandi(BaseAddress, (address >> 8) & 0x000f0000);
-	sceGuSendCommandi(IndexAddress, address & 0x00ffffff);
-	address = reinterpret_cast<uintptr_t>(vertices);
-	sceGuSendCommandi(BaseAddress, (address >> 8) & 0x000f0000);
-	sceGuSendCommandi(VertexAddress, address & 0x00ffffff);
-	sceGuSendCommandi(Primitive, (primitive << 16) | count);
-}
-
-void submitVertices(const void* vertices, u32 count, int primitive, const u16* indices = nullptr, bool skinned = false,
-                    bool persistent = false, const u32* commands = nullptr)
-{
-	if (!vertices || count == 0) {
+	if (sState.guInitialised && (sState.raster.knownValues & 512)
+	    && !memcmp(sState.raster.textureGenerationMatrix, matrix, sizeof(Mtx))) {
+		++sTimings.rasterReuses;
 		return;
 	}
+	memcpy(sState.raster.textureGenerationMatrix, matrix, sizeof(Mtx));
+	sState.raster.knownValues |= 512;
+	++sTimings.rasterChanges;
+	ScePspFMatrix4 converted = positionMatrix(matrix);
+	sceGuSetMatrix(GU_TEXTURE, &converted);
+}
+
+bool affineTextureGenerator(u32 selector)
+{
+	if (selector < GX_TEXMTX0 || selector >= GX_IDENTITY) return false;
+	if (sState.texType == GX_TG_MTX2X4) return true;
+	if (sState.texType != GX_TG_MTX3X4) return false;
+	const Mtx& m = sState.textureMatrices[(selector - GX_TEXMTX0) / 3];
+	// The CPU skips division for zero q. GE divides by q, so both affine
+	// cases use a constant one. Genuine projective/selected/bone UVs retain
+	// their CPU path, including its per-vertex zero-q behavior.
+	return m[2][0] == 0 && m[2][1] == 0 && m[2][2] == 0
+	    && (m[2][3] == 1 || fabsf(m[2][3]) <= 1e-8f);
+}
+
+bool hardwarePositionTexGen(bool skinned)
+{
+	return !skinned && sState.transform3D && sState.textureEnabled && sState.texSource == GX_TG_POS
+	    && !sState.normalTextureByPosition && sState.attributes[meshUvMatrixAttribute()].source == GX_NONE
+	    && affineTextureGenerator(sState.texMatrix);
+}
+
+bool hardwareUvTexGen()
+{
+	// UV projection consumes the original UV attribute, unaffected by bones.
+	// It is safe to retain raw UVs even with texturing temporarily disabled.
+	return sState.transform3D && sState.texSource >= GX_TG_TEX0 && sState.texSource <= GX_TG_TEX7
+	    && !sState.normalTextureByPosition && sState.attributes[meshUvMatrixAttribute()].source == GX_NONE
+	    && affineTextureGenerator(sState.texMatrix);
+}
+
+u32 normalTextureSelector(u32 rigidMatrix)
+{
+	return sState.texMatrix + (sState.normalTextureByPosition ? rigidMatrix * 3 : 0);
+}
+
+bool hardwareNormalTexGen(bool skinned, u32 rigidMatrix)
+{
+	const auto& normal = sState.attributes[sState.attributes[GX_VA_NBT].source != GX_NONE ? GX_VA_NBT : GX_VA_NRM];
+	return !skinned && sState.transform3D && sState.textureEnabled && sState.texSource == GX_TG_NRM
+	    && sState.attributes[meshUvMatrixAttribute()].source == GX_NONE
+	    && normal.source != GX_NONE && normal.array && normal.componentType == GX_F32
+	    && affineTextureGenerator(normalTextureSelector(rigidMatrix));
+}
+
+// Select texture state shared by every kind of draw. textureProjection is the
+// GU_TEXTURE_MATRIX source, or negative when vertices carry final UVs.
+void prepareSubmission(int textureProjection, const Mtx textureMatrix)
+{
 	++sDebugDrawCalls;
-	sDebugVertexCount += count;
 	if (sState.textureEnabled) ++sDebugTexturedDrawCalls;
 	if (sState.textureEnabled && sBoundTexture) sBoundTexture->gpuEpoch = sMeshCacheEpoch;
-	if (sState.textureEnabled) setGuEnabled(GU_TEXTURE_2D, true); else setGuEnabled(GU_TEXTURE_2D, false);
+	setGuEnabled(GU_TEXTURE_2D, sState.textureEnabled && !REMOTE_FLAG(16));
+	setGuTextureMapping(textureProjection >= 0 ? GU_TEXTURE_MATRIX : GU_TEXTURE_COORDS,
+	                    textureProjection >= 0 ? textureProjection : GU_POSITION);
+	if (textureProjection >= 0) setGuTextureGenerationMatrix(textureMatrix);
 	if (sState.textureEnabled) {
-		bool palette = !sState.materialPass && paletteMaterial();
-		setGuTextureFunction(palette ? GU_TFX_BLEND : GU_TFX_MODULATE,
-		                     palette || sState.materialPass == MaterialAdd || sState.materialPass == MaterialMultiply ? GU_TCC_RGB : GU_TCC_RGBA);
-		if (palette) setGuTextureEnvironment(0x00ffffff);
+		const bool palette = !sState.materialPass && paletteMaterial();
+		const bool ramp = !palette && rampMaterial();
+		const bool opaqueTexels = palette || (ramp && !sTevRamp.textureAlpha)
+		    || sState.materialPass == MaterialAdd || sState.materialPass == MaterialMultiply;
+		setGuTextureFunction(palette || ramp ? GU_TFX_BLEND : GU_TFX_MODULATE, opaqueTexels ? GU_TCC_RGB : GU_TCC_RGBA);
+		if (palette || ramp) setGuTextureEnvironment(palette ? 0x00ffffff : sTevRamp.high & 0x00ffffff);
 	}
-	const int format = GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF
-	                 | (indices ? GU_INDEX_16BIT : 0)
-	                 | (skinned ? GU_WEIGHT_8BIT | GU_WEIGHTS(8) : 0)
-	                 | (sState.transform3D ? GU_TRANSFORM_3D : GU_TRANSFORM_2D);
-	if (persistent && (sCachedDrawBatch++ & 15)) {
-		++sTimings.deferredCachedDraws;
-		if (commands && sState.transform3D) {
-			// Keep the precompiled addresses/format, but inline their words.
-			// GE CALL/RET saved CPU emissions while adding a GPU control-flow
-			// and RAM fetch dependency for every tiny mesh in the title.
-			sceGuSendCommandi(0x12, commands[0] & 0x00ffffff);
-			sceGuSendCommandi(0x10, commands[1] & 0x00ffffff);
-			sceGuSendCommandi(0x02, commands[2] & 0x00ffffff);
-			sceGuSendCommandi(0x10, commands[3] & 0x00ffffff);
-			sceGuSendCommandi(0x01, commands[4] & 0x00ffffff);
-			sceGuSendCommandi(0x04, commands[5] & 0x00ffffff);
-			++sTimings.compiledMeshDraws;
-		} else queueCachedDraw(vertices, count, primitive, indices, format);
-	} else {
-		if (!persistent) sCachedDrawBatch = 0;
-		else ++sTimings.cachedDrawKicks;
-		sceGuDrawArray(primitive, format, count, indices, vertices);
+	if (REMOTE_FLAG(8)) sceGuScissor(0, 0, 8, 8);
+}
+
+// Every GE stall-address update is a syscall. Publish queued commands once
+// per sixteen draws; finishing the list publishes whatever remains.
+void finishSubmission(u32 vertexCount)
+{
+	sDebugVertexCount += vertexCount;
+	if ((sCachedDrawBatch++ & 15) || REMOTE_FLAG(1)) return;
+	publishTransientVertices();
+	++sTimings.kicks;
+#if defined(__mips__)
+	sceGeListUpdateStallAddr(ge_list_executed[0], gu_list->current);
+#else
+	sceGeListUpdateStallAddr(0, nullptr);
+#endif
+}
+
+// Immediate geometry: transient vertices with their own colours and UVs.
+void submitVertices(const PspGxVertex* vertices, u32 count, int primitive)
+{
+	if (!vertices || count == 0) return;
+	prepareSubmission(-1, nullptr);
+	if (!REMOTE_FLAG(2)) {
+		const uintptr_t address = reinterpret_cast<uintptr_t>(vertices);
+		const u32 commands[4] = {
+			u32(0x12000000 | GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | (sState.transform3D ? GU_TRANSFORM_3D : GU_TRANSFORM_2D)),
+			u32(0x10000000 | ((address >> 8) & 0x000f0000)), u32(0x01000000 | (address & 0x00ffffff)), u32(0x04000000 | primitive << 16 | count),
+		};
+		emitGuWords<4>(commands);
 	}
+	finishSubmission(count);
 }
 
 void reserveDisplayListMemory(u32 byteCount)
@@ -1099,7 +1024,7 @@ void reserveDisplayListMemory(u32 byteCount)
 	// here also makes it safe for later transient allocations to reuse the
 	// beginning of the list without clobbering vertices still in flight.
 	u32 waitStart = sceKernelGetSystemTimeLow();
-	sceGuFinish();
+	finishGuList();
 	sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
 	meshCacheGpuIdle();
 	sTimings.listWait += (u32)(sceKernelGetSystemTimeLow() - waitStart);
@@ -1111,16 +1036,63 @@ void reserveDisplayListMemory(u32 byteCount)
 	++sDebugListSplits;
 }
 
+void* allocateTransientVertices(u32 bytes)
+{
+	if (bytes > sizeof(sTransientVertices)) return nullptr;
+	// Each allocation owns full cache lines: subsequent writes cannot dirty
+	// a line already published to an in-flight GE draw.
+	const u32 alignedBytes = (bytes + 63) & ~63U;
+	reserveDisplayListMemory(0);
+	if (sTransientUsed + alignedBytes > sizeof(sTransientVertices)) {
+		u32 start = sceKernelGetSystemTimeLow();
+		finishGuList(); sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+		meshCacheGpuIdle();
+		sTimings.listWait += u32(sceKernelGetSystemTimeLow() - start);
+		++sTimings.splits; ++sTimings.transientArenaSplits;
+		sceGuStart(GU_DIRECT, sGxDisplayList);
+	}
+	void* result = sTransientVertices + sTransientUsed;
+	sTransientUsed += alignedBytes;
+	sTimings.transientBytes += bytes;
+	return result;
+}
+
+void modelMatrixCommands(const Mtx matrix, u32 (&commands)[13])
+{
+	commands[0] = 0x3a000000;
+	for (u32 column = 0; column < 4; ++column) for (u32 row = 0; row < 3; ++row) {
+		u32 bits; memcpy(&bits,&matrix[row][column],sizeof(bits));
+		commands[1+column*3+row] = 0x3b000000 | (bits >> 8);
+	}
+}
+
 void loadGuPositionMatrix(u32 index)
 {
 	index = MIN(index, 9U);
 	if (sState.guPositionMatrixValid && sState.guPositionMatrix == index) return;
-	ScePspFMatrix4 converted = positionMatrix(sState.positionMatrices[index]);
 	// Draws are submitted with sceGuDrawArray, not sceGumDrawArray.  Send the
 	// matrix directly to the GE rather than only updating GUM's software stack.
+#if defined(__mips__)
+	u32 commands[13]; modelMatrixCommands(sState.positionMatrices[index],commands);
+	emitGuWords<13>(commands);
+#else
+	ScePspFMatrix4 converted = positionMatrix(sState.positionMatrices[index]);
 	sceGuSetMatrix(GU_MODEL, &converted);
+#endif
 	++sTimings.modelMatrixUploads;
 	sState.guPositionMatrix = index;
+	sState.guPositionMatrixValid = true;
+}
+
+// Bones and pretransformed vertices already contain the model/view transform.
+const u32 kIdentityMatrix = 10;
+void loadGuIdentityMatrix()
+{
+	if (sState.guPositionMatrixValid && sState.guPositionMatrix == kIdentityMatrix) return;
+	ScePspFMatrix4 identity = identityMatrix();
+	sceGuSetMatrix(GU_MODEL, &identity);
+	++sTimings.modelMatrixUploads;
+	sState.guPositionMatrix = kIdentityMatrix;
 	sState.guPositionMatrixValid = true;
 }
 
@@ -1128,25 +1100,6 @@ struct MeshLayout {
 	u32 stride;
 	s32 offset[GX_VA_MAX_ATTR];
 };
-
-// Bone assignments are part of the list, but the matrices animate each draw.
-// Reuse the same slot ordering for conversion and cached submissions.
-bool loadMeshMatrices(u32 mask, u32 rigidMatrix)
-{
-	bool skinned = (mask & (mask - 1)) != 0;
-	if (skinned) {
-		ScePspFMatrix4 identity = identityMatrix();
-		sceGuSetMatrix(GU_MODEL, &identity);
-		++sTimings.modelMatrixUploads;
-		sState.guPositionMatrixValid = false;
-		u32 slot = 0;
-		for (u32 i = 0; i < 10; ++i) if (mask & (1U << i)) {
-			ScePspFMatrix4 matrix = positionMatrix(sState.positionMatrices[i]);
-			sceGuBoneMatrix(slot++, &matrix);
-		}
-	} else loadGuPositionMatrix(rigidMatrix);
-	return skinned;
-}
 
 bool meshLayout(MeshLayout& layout)
 {
@@ -1194,44 +1147,6 @@ u32 meshMatrixIndex(const u8* vertex, const MeshLayout& layout)
 	    : MIN(meshIndex(vertex, layout, GX_VA_PNMTXIDX) / 3, 9U);
 }
 
-// Cache native vertices and fixed bone weights, with snapshots of their input
-// bytes. Model matrices remain live GE state and are deliberately excluded.
-// Native buffers go directly to the GE. Entries stay pinned until a GPU sync
-// completes; replacements can never free geometry that is still in flight.
-struct MeshAttributeKey {
-	const u8* array;
-	u8 source, count, componentType, fraction, stride;
-};
-
-struct MeshCacheKey {
-	u64 modelRevision;
-	// Every source affects FIFO offsets; only these five arrays supply output.
-	u8 sources[GX_VA_MAX_ATTR];
-	MeshAttributeKey attributes[5];
-	u32 currentColour, currentMatrix;
-	u32 uvAttribute;
-	u32 uvMatrixAttribute;
-	GXColorS10 tint;
-	GXTevOp tintOp;
-	GXTevBias tintBias;
-	GXTevScale tintScale;
-	bool tintEnabled;
-	bool paletteEnabled;
-	u32 paletteColour;
-	GXTexGenSrc texSource;
-	GXTexGenType texType;
-	u32 texMatrix;
-	bool generatedTexCoords;
-	bool normalTextureByPosition;
-	Mtx textureMatrices[10];
-};
-
-u32 meshCacheKeyBytes(const MeshCacheKey& key)
-{
-	return offsetof(MeshCacheKey, textureMatrices) + (!key.generatedTexCoords ? 0
-	    : key.sources[key.uvMatrixAttribute] != GX_NONE || key.normalTextureByPosition ? sizeof(key.textureMatrices) : sizeof(Mtx));
-}
-
 // Equality only: unlike memcmp, no byte ordering result is needed. PSP libc
 // compares an entire buffer bytewise if either input starts unaligned.
 struct __attribute__((packed, may_alias)) MeshUnalignedWord { unsigned int value; };
@@ -1264,678 +1179,7 @@ bool meshBytesEqual(const void* left, const void* right, u32 bytes)
 	return meshBytesEqualWords<MeshAlignedWord>(a, b, bytes);
 }
 
-struct MeshArraySnapshot {
-	const u8* source;
-	u8* snapshot;
-	u32 bytes;
-	u64 generation, lastUse;
-};
-MeshArraySnapshot sMeshArrays[64][4];
-u32 sMeshArrayBytes;
-u64 sMeshArrayGeneration, sMeshArrayUse;
-const u32 kMeshArrayLimit = 2 * 1024 * 1024;
-PikminPsp::MeshValidationScope* sMeshValidationScope;
-
-void releaseMeshArray(MeshArraySnapshot& array)
-{
-	if (array.snapshot) { free(array.snapshot); sMeshArrayBytes -= array.bytes; }
-	array = {};
-}
-
-MeshArraySnapshot* validateMeshArrayStorage(const void* source, u32 bytes)
-{
-	if (!source || !bytes || bytes > kMeshArrayLimit) return nullptr;
-	uintptr_t address = reinterpret_cast<uintptr_t>(source);
-	MeshArraySnapshot* set = sMeshArrays[((address >> 5) ^ (address >> 13)) & 63];
-	MeshArraySnapshot* slot = nullptr;
-	for (u32 i = 0; i < 4; ++i) {
-		MeshArraySnapshot& entry = set[i];
-		if (entry.snapshot && entry.source == source && entry.bytes == bytes) {
-			if (!meshBytesEqual(source, entry.snapshot, bytes)) {
-				memcpy(entry.snapshot, source, bytes);
-				entry.generation = ++sMeshArrayGeneration;
-			}
-			entry.lastUse = ++sMeshArrayUse;
-			return &entry;
-		}
-		if (!slot || !entry.snapshot || (slot->snapshot && entry.lastUse < slot->lastUse)) slot = &entry;
-	}
-	releaseMeshArray(*slot);
-	while (sMeshArrayBytes + bytes > kMeshArrayLimit) {
-		MeshArraySnapshot* oldest = nullptr;
-		for (auto& bucket : sMeshArrays) for (auto& entry : bucket)
-			if (entry.snapshot && (!oldest || entry.lastUse < oldest->lastUse)) oldest = &entry;
-		if (!oldest) return nullptr;
-		releaseMeshArray(*oldest);
-	}
-	u8* snapshot = static_cast<u8*>(memalign(64, bytes));
-	if (!snapshot) return nullptr;
-	memcpy(snapshot, source, bytes);
-	slot->source = static_cast<const u8*>(source); slot->snapshot = snapshot; slot->bytes = bytes;
-	slot->generation = ++sMeshArrayGeneration; slot->lastUse = ++sMeshArrayUse;
-	sMeshArrayBytes += bytes;
-	return slot;
-}
-
-struct MeshInputRange {
-	const u8* begin;
-	const u8* end;
-	u64 generation;
-	void include(const void* address, u32 bytes) {
-		const u8* p = static_cast<const u8*>(address);
-		if (!begin || p < begin) begin = p;
-		if (!end || p + bytes > end) end = p + bytes;
-	}
-};
-
-MeshArraySnapshot* validatedMeshRange(const MeshInputRange& range, u32 index)
-{
-	if (!sMeshValidationScope || !range.begin) return nullptr;
-	GXAttr attr = index == 0 ? GX_VA_POS : index == 1 ? GX_VA_CLR0 : index == 2 ? GX_VA_TEX0
-	    : sState.attributes[GX_VA_NBT].source != GX_NONE ? GX_VA_NBT : GX_VA_NRM;
-	auto* array = static_cast<MeshArraySnapshot*>(sMeshValidationScope->arrays[attr]);
-	if (!array || !array->snapshot || array->source != sState.attributes[attr].array) return nullptr;
-	if ((uintptr_t)range.begin < (uintptr_t)array->source
-	    || (uintptr_t)range.end > (uintptr_t)array->source + array->bytes) return nullptr;
-	return array;
-}
-
-struct MeshCacheEntry {
-	const u8* list;
-	u8* storage;
-	u32 listBytes, nativeBytes, allocationBytes, indexCount, vertexCount, primitiveCount, rigidMatrix, matrixMask, vertexSize;
-	u32 drawPrimitive, indicesSaved;
-	u32 verticesSaved;
-	u64 lastUse, gpuEpoch;
-	MeshInputRange inputs[4];
-	bool hasTexCoordInputs;
-};
-
-// Keep the inputs to generated UVs so animated reflection/projection matrices
-// can update UVs without decoding lists, rebuilding indices or replacing buffers.
-struct MeshTexCoordInput { f32 x, y, z; u32 matrix; };
-
-// Weld identical FIFO records across primitives, preserving every attribute
-// index and matrix selector (including inputs to future animated UVs). Each
-// original primitive still receives distinct indices, so its degenerates and
-// winding remain unchanged. Scratch storage never goes into a queued GE list.
-struct MeshVertexSlot { const u8* record; u32 epoch; u16 index, primitive; };
-MeshVertexSlot sMeshVertexSlots[1024];
-u16 sMeshVertexRemap[65536];
-u32 sMeshVertexEpoch;
-
-void beginMeshVertexWeld()
-{
-	if (++sMeshVertexEpoch == 0) {
-		memset(sMeshVertexSlots, 0, sizeof(sMeshVertexSlots));
-		++sMeshVertexEpoch;
-	}
-}
-
-u32 weldMeshVertex(const u8* record, u32 stride, u32 primitive, u32 nextIndex)
-{
-	u32 hash = 2166136261U;
-	for (u32 i = 0; i < stride; ++i) hash = (hash ^ record[i]) * 16777619U;
-	// Bounded probing keeps pathological/full lists cheap; a missed weld
-	// simply retains the original vertex. No allocation or cache-hit work.
-	for (u32 probe = 0; probe < 8; ++probe) {
-		auto& slot = sMeshVertexSlots[(hash + probe) & 1023];
-		if (slot.epoch != sMeshVertexEpoch) {
-			slot = {record, sMeshVertexEpoch, u16(nextIndex), u16(primitive)};
-			break;
-		}
-		if (memcmp(slot.record, record, stride) == 0) {
-			if (slot.primitive == primitive) break;
-			slot.primitive = primitive;
-			return slot.index;
-		}
-	}
-	return nextIndex;
-}
-
-struct MeshUvTransform {
-	const f32* matrix;
-	bool projective;
-	void initialise(u32 selector) {
-		matrix = selector >= GX_TEXMTX0 && selector < GX_IDENTITY
-		    ? &sState.textureMatrices[(selector - GX_TEXMTX0) / 3][0][0] : nullptr;
-		projective = matrix && sState.texType == GX_TG_MTX3X4;
-		// Reflection matrices commonly have q=1. Preserve the existing
-		// division/rounding for all other projective matrices.
-		if (projective && matrix[8] == 0 && matrix[9] == 0 && matrix[10] == 0
-		    && (matrix[11] == 1 || fabsf(matrix[11]) <= 1e-8f)) projective = false;
-	}
-	void apply(PspGxVertex& out, const MeshTexCoordInput& in) const {
-		const f32* m = matrix;
-		out.u = m[0]*in.x + m[1]*in.y + m[2]*in.z + m[3];
-		out.v = m[4]*in.x + m[5]*in.y + m[6]*in.z + m[7];
-		if (projective) {
-			f32 q = m[8]*in.x + m[9]*in.y + m[10]*in.z + m[11];
-			if (fabsf(q) > 1e-8f) { out.u /= q; out.v /= q; }
-		}
-	}
-};
-
-template <bool Skinned, bool Selected>
-void refreshMeshTexCoords(u8* output, const u8* stored, const MeshTexCoordInput* inputs, u32 count)
-{
-	MeshUvTransform uniform, transforms[10];
-	if (Selected) for (u32 i = 0; i < 10; ++i) transforms[i].initialise(GX_TEXMTX0 + i * 3);
-	else uniform.initialise(sState.texMatrix);
-	const u32 vertexSize = Skinned ? sizeof(PspGxSkinnedVertex) : sizeof(PspGxVertex);
-	for (u32 i = 0; i < count; ++i, output += vertexSize, stored += vertexSize) {
-		u32 offset = 0;
-		if (Skinned) {
-			memcpy(output, stored, sizeof(PspGxSkinnedVertex::weights));
-			offset = offsetof(PspGxSkinnedVertex, vertex);
-		}
-		auto& out = *reinterpret_cast<PspGxVertex*>(output + offset);
-		const auto& source = *reinterpret_cast<const PspGxVertex*>(stored + offset);
-		// Copy geometry/weights and generate UVs in a single streaming pass.
-		out.colour = source.colour;
-		out.x = source.x; out.y = source.y; out.z = source.z;
-		const MeshUvTransform* transform = nullptr;
-		u32 selector = inputs[i].matrix;
-		if (Selected) {
-			if (selector >= GX_TEXMTX0 && selector < GX_IDENTITY) transform = &transforms[(selector - GX_TEXMTX0) / 3];
-		} else if (selector == sState.texMatrix && uniform.matrix) transform = &uniform;
-		if (transform) transform->apply(out, inputs[i]);
-		else { out.u = source.u; out.v = source.v; }
-	}
-}
-
-void refreshMeshVertices(u8* output, const u8* stored, const MeshTexCoordInput* inputs, u32 count, bool skinned)
-{
-	const bool selected = sState.attributes[meshUvMatrixAttribute()].source != GX_NONE || sState.normalTextureByPosition;
-	if (skinned) {
-		if (selected) refreshMeshTexCoords<true, true>(output, stored, inputs, count);
-		else refreshMeshTexCoords<true, false>(output, stored, inputs, count);
-	} else {
-		if (selected) refreshMeshTexCoords<false, true>(output, stored, inputs, count);
-		else refreshMeshTexCoords<false, false>(output, stored, inputs, count);
-	}
-}
-
-const u32 kMeshCacheLimit = 4 * 1024 * 1024;
-const u32 kMeshCacheDataOffset = (sizeof(MeshCacheKey) + 63) & ~63U;
-const u32 kMeshCacheCommandBytes = 64;
-u64 meshCacheAlignedSize(u64 bytes) { return (bytes + 63) & ~63ULL; }
-// The title has 606 lists; eight ways avoid repeatedly rebuilding lists that
-// collide in the same bucket despite fitting comfortably in the byte budget.
-MeshCacheEntry sMeshCache[256][8];
-// Eight address/length tags occupy 64 bytes on PSP. A failed probe need not
-// fetch a large geometry/lifetime entry just to reject its list.
-struct MeshCacheTag { const u8* list; u32 bytes; };
-alignas(64) MeshCacheTag sMeshCacheTags[256][8];
-u32 sMeshCacheBytes;
-u64 sMeshCacheUse;
-
-MeshCacheTag& meshCacheTag(MeshCacheEntry& entry)
-{
-	// Entries passed here always belong to the fixed cache table.
-	uintptr_t index = (reinterpret_cast<uintptr_t>(&entry) - reinterpret_cast<uintptr_t>(sMeshCache)) / sizeof(MeshCacheEntry);
-	return sMeshCacheTags[index / 8][index % 8];
-}
-
-u32* meshCacheCommands(const MeshCacheEntry& entry)
-{
-	return reinterpret_cast<u32*>(entry.storage + kMeshCacheDataOffset + meshCacheAlignedSize(entry.nativeBytes));
-}
-
-void releaseMeshCacheEntry(MeshCacheEntry& entry)
-{
-	meshCacheTag(entry) = {};
-	if (entry.storage) { free(entry.storage); sMeshCacheBytes -= entry.allocationBytes; }
-	entry = {};
-}
-
-MeshCacheEntry* oldestUnpinnedMesh()
-{
-	MeshCacheEntry* oldest = nullptr;
-	for (auto& set : sMeshCache) for (auto& entry : set)
-		if (entry.storage && entry.gpuEpoch != sMeshCacheEpoch && (!oldest || entry.lastUse < oldest->lastUse)) oldest = &entry;
-	return oldest;
-}
-
-void clearMeshCache()
-{
-	bool pinned = false;
-	for (auto& set : sMeshCache) for (auto& entry : set)
-		if (entry.storage && entry.gpuEpoch == sMeshCacheEpoch) pinned = true;
-	if (pinned) { sceGuFinish(); sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE); meshCacheGpuIdle(); }
-	for (auto& set : sMeshCache) for (auto& entry : set) releaseMeshCacheEntry(entry);
-	sMeshCacheUse = 0;
-	for (auto& set : sMeshArrays) for (auto& array : set) releaseMeshArray(array);
-}
-
-void meshCacheKey(MeshCacheKey& key)
-{
-	++sTimings.meshKeyBuilds;
-	memset(&key, 0, offsetof(MeshCacheKey, textureMatrices));
-	key.modelRevision = sMeshValidationScope ? sMeshValidationScope->modelRevision : 0;
-	memcpy(key.sources, sState.attributeSources, sizeof(key.sources));
-	const GXAttr consumed[] = { GX_VA_POS, GX_VA_CLR0, meshUvAttribute(), GX_VA_NRM, GX_VA_NBT };
-	for (u32 i = 0; i < ARRAY_SIZE(consumed); ++i) {
-		if (i >= 3 && sState.texSource != GX_TG_NRM) continue;
-		const auto& source = sState.attributes[consumed[i]];
-		auto& target = key.attributes[i];
-		target.source = source.source;
-		if (source.source == GX_NONE) continue;
-		target.array = source.array;
-		target.count = source.count;
-		target.componentType = source.componentType;
-		target.fraction = source.fraction;
-		target.stride = source.stride;
-	}
-	key.currentColour = sState.attributes[GX_VA_CLR0].source == GX_NONE ? sState.currentColour : 0;
-	key.currentMatrix = sState.attributes[GX_VA_PNMTXIDX].source == GX_NONE ? sState.currentPositionMatrix : 0;
-	key.uvAttribute = meshUvAttribute();
-	key.uvMatrixAttribute = meshUvMatrixAttribute();
-	key.paletteEnabled = materialColourOverride();
-	if (key.paletteEnabled) key.paletteColour = materialPrimaryColour();
-	key.tintEnabled = sState.multiplyTevColour0 && sState.tevColourOp == GX_TEV_ADD && sState.tevColourBias == GX_TB_ZERO;
-	if (key.tintEnabled) {
-		key.tint = sState.tevColour0;
-		key.tintOp = sState.tevColourOp; key.tintBias = sState.tevColourBias; key.tintScale = sState.tevColourScale;
-	}
-	// Ordinary UVs do not depend on texture-matrix animation elsewhere.
-	if (generatedMeshUv()) {
-		key.generatedTexCoords = true;
-		key.normalTextureByPosition = sState.normalTextureByPosition;
-		key.texSource = sState.texSource; key.texType = sState.texType; key.texMatrix = sState.texMatrix;
-		if (sState.attributes[meshUvMatrixAttribute()].source != GX_NONE || sState.normalTextureByPosition) {
-			memcpy(key.textureMatrices, sState.textureMatrices, sizeof(key.textureMatrices));
-		} else {
-			// No per-vertex matrix selector: compare just the selected matrix,
-			// packed into slot zero instead of clearing/copying all ten slots.
-			if (key.texMatrix >= GX_TEXMTX0 && key.texMatrix < GX_IDENTITY)
-				memcpy(key.textureMatrices[0], sState.textureMatrices[(key.texMatrix - GX_TEXMTX0) / 3], sizeof(Mtx));
-			else memset(key.textureMatrices[0], 0, sizeof(Mtx));
-		}
-	}
-
-}
-
-bool meshTextureMatricesMatch(const MeshCacheKey& saved)
-{
-	if (!saved.generatedTexCoords) return true;
-	if (saved.sources[saved.uvMatrixAttribute] != GX_NONE || saved.normalTextureByPosition)
-		return meshBytesEqual(saved.textureMatrices, sState.textureMatrices, sizeof(saved.textureMatrices));
-	if (saved.texMatrix >= GX_TEXMTX0 && saved.texMatrix < GX_IDENTITY)
-		return meshBytesEqual(saved.textureMatrices[0], sState.textureMatrices[(saved.texMatrix - GX_TEXMTX0) / 3], sizeof(Mtx));
-	// Key construction stores zero for identity/invalid selectors. Neither
-	// consumes a texture matrix, so edits to those matrices cannot affect it.
-	return true;
-}
-
-// Compare canonical key fields directly against live state. Cache hits need
-// no cleared stack key, descriptor gathering, or texture-matrix copies.
-bool meshCacheStateMatches(const MeshCacheKey& saved, bool allowTexCoordRefresh)
-{
-	if (saved.modelRevision != (sMeshValidationScope ? sMeshValidationScope->modelRevision : 0)
-	    || !meshBytesEqual(saved.sources, sState.attributeSources, sizeof(saved.sources))) return false;
-	if (saved.uvAttribute != (u32)meshUvAttribute() || saved.uvMatrixAttribute != (u32)meshUvMatrixAttribute()) return false;
-	const GXAttr consumed[] = { GX_VA_POS, GX_VA_CLR0, meshUvAttribute(), GX_VA_NRM, GX_VA_NBT };
-	for (u32 i = 0; i < ARRAY_SIZE(consumed); ++i) {
-		if (i >= 3 && sState.texSource != GX_TG_NRM) continue;
-		const auto& source = sState.attributes[consumed[i]];
-		if (source.source == GX_NONE) continue;
-		const auto& target = saved.attributes[i];
-		if (target.array != source.array || target.count != source.count || target.componentType != source.componentType
-		    || target.fraction != source.fraction || target.stride != source.stride) return false;
-	}
-	if (sState.attributes[GX_VA_CLR0].source == GX_NONE && saved.currentColour != sState.currentColour) return false;
-	if (sState.attributes[GX_VA_PNMTXIDX].source == GX_NONE && saved.currentMatrix != sState.currentPositionMatrix) return false;
-	const bool palette = materialColourOverride();
-	if (saved.paletteEnabled != palette || (palette && saved.paletteColour != materialPrimaryColour())) return false;
-	const bool tinted = sState.multiplyTevColour0 && sState.tevColourOp == GX_TEV_ADD && sState.tevColourBias == GX_TB_ZERO;
-	if (saved.tintEnabled != tinted) return false;
-	if (tinted && (!meshBytesEqual(&saved.tint, &sState.tevColour0, sizeof(saved.tint))
-	    || saved.tintOp != sState.tevColourOp || saved.tintBias != sState.tevColourBias || saved.tintScale != sState.tevColourScale)) return false;
-	const bool generated = generatedMeshUv();
-	if (saved.generatedTexCoords != generated) return false;
-	if (generated && saved.normalTextureByPosition != sState.normalTextureByPosition) return false;
-	if (generated && (saved.texSource != sState.texSource || saved.texType != sState.texType || saved.texMatrix != sState.texMatrix)) return false;
-	return allowTexCoordRefresh || meshTextureMatricesMatch(saved);
-}
-
-u32 meshCacheSet(const u8* list)
-{
-	uintptr_t address = reinterpret_cast<uintptr_t>(list);
-	return ((address >> 5) ^ (address >> 13)) & 255;
-}
-
-MeshCacheEntry* findCachedMesh(const u8* list, u32 bytes)
-{
-	bool foundList = false, foundState = false;
-	const u32 set = meshCacheSet(list);
-	for (u32 way = 0; way < 8; ++way) {
-		const MeshCacheTag& tag = sMeshCacheTags[set][way];
-		if (!tag.list || tag.list != list || tag.bytes != bytes) continue;
-		MeshCacheEntry& entry = sMeshCache[set][way];
-		foundList = true;
-		const auto& saved = *reinterpret_cast<const MeshCacheKey*>(entry.storage);
-		if (!meshCacheStateMatches(saved, entry.hasTexCoordInputs)) continue;
-		foundState = true;
-		if (saved.modelRevision) { entry.lastUse = ++sMeshCacheUse; return &entry; }
-		const u8* snapshot = reinterpret_cast<const u8*>(meshCacheCommands(entry)) + kMeshCacheCommandBytes;
-		if (!meshBytesEqual(snapshot, list, bytes)) continue;
-		snapshot += meshCacheAlignedSize(bytes);
-		bool equal = true;
-		for (u32 i = 0; i < 4; ++i) {
-			const auto& range = entry.inputs[i];
-			if (!range.begin) continue;
-			if (range.generation) {
-				MeshArraySnapshot* array = validatedMeshRange(range, i);
-				if (!array || array->generation != range.generation) { equal = false; break; }
-				continue;
-			}
-			u32 length = range.end - range.begin;
-			if (!meshBytesEqual(snapshot, range.begin, length)) { equal = false; break; }
-			snapshot += meshCacheAlignedSize(length);
-		}
-		if (equal) { entry.lastUse = ++sMeshCacheUse; return &entry; }
-	}
-	if (foundState) ++sTimings.meshMissSource;
-	else if (foundList) ++sTimings.meshMissState;
-	else ++sTimings.meshMissAbsent;
-	return nullptr;
-}
-
-void cacheMesh(const u8* list, u32 listBytes, const MeshCacheKey& key, const MeshInputRange (&inputs)[4],
-               const void* vertices, u32 nativeBytes, u32 indexCount, u32 vertexCount, u32 primitives, u32 matrix,
-               u32 matrixMask, u32 vertexSize, bool hasTexCoordInputs, u32 drawPrimitive, u32 indicesSaved, u32 verticesSaved)
-{
-	MeshInputRange savedInputs[4];
-	memcpy(savedInputs, inputs, sizeof(savedInputs));
-	if (key.modelRevision) memset(savedInputs, 0, sizeof(savedInputs));
-	const u32 snapshotListBytes = key.modelRevision ? 0 : listBytes;
-	u64 total = kMeshCacheDataOffset + meshCacheAlignedSize(snapshotListBytes) + meshCacheAlignedSize(nativeBytes) + kMeshCacheCommandBytes;
-	for (u32 i = 0; i < 4; ++i) {
-		auto& range = savedInputs[i];
-		if (!range.begin) continue;
-		if (MeshArraySnapshot* array = validatedMeshRange(range, i)) range.generation = array->generation;
-		else total += meshCacheAlignedSize(range.end - range.begin);
-	}
-	if (total > kMeshCacheLimit) { ++sTimings.meshStoreFailures; return; }
-	MeshCacheEntry* slot = nullptr;
-	for (auto& entry : sMeshCache[meshCacheSet(list)]) {
-		if (!entry.storage) { slot = &entry; break; }
-		if (entry.gpuEpoch == sMeshCacheEpoch) continue;
-		// A list can have several live material/projection variants. Replacing
-		// the first matching address evicts unrelated variants on every pass.
-		if (entry.list == list && entry.listBytes == listBytes
-		    && meshBytesEqual(entry.storage, &key, meshCacheKeyBytes(key))) { slot = &entry; break; }
-		if (!slot || entry.lastUse < slot->lastUse) slot = &entry;
-	}
-	if (!slot) { ++sTimings.meshStoreFailures; return; } // All ways are GPU-pinned.
-	if (slot->storage) ++sTimings.meshEvictions;
-	releaseMeshCacheEntry(*slot);
-	while (sMeshCacheBytes + total > kMeshCacheLimit) {
-		MeshCacheEntry* oldest = oldestUnpinnedMesh();
-		if (!oldest) { ++sTimings.meshStoreFailures; return; }
-		++sTimings.meshEvictions;
-		releaseMeshCacheEntry(*oldest);
-	}
-	u8* storage = static_cast<u8*>(memalign(64, total));
-	// PSP heap pressure can precede the cache's own byte limit. Reclaim idle
-	// geometry (including old title models) instead of retrying an uncached
-	// conversion forever while those allocations occupy the remaining heap.
-	while (!storage) {
-		MeshCacheEntry* oldest = oldestUnpinnedMesh();
-		if (!oldest) break;
-		++sTimings.meshEvictions; ++sTimings.meshMemoryEvictions;
-		releaseMeshCacheEntry(*oldest);
-		storage = static_cast<u8*>(memalign(64, total));
-	}
-	if (!storage) { ++sTimings.meshStoreFailures; return; }
-	memcpy(storage, &key, meshCacheKeyBytes(key));
-	memcpy(storage + kMeshCacheDataOffset, vertices, nativeBytes);
-	u32* commands = reinterpret_cast<u32*>(storage + kMeshCacheDataOffset + meshCacheAlignedSize(nativeBytes));
-	const int format = GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D
-	    | (vertexSize == sizeof(PspGxSkinnedVertex) ? GU_WEIGHT_8BIT | GU_WEIGHTS(8) : 0);
-	uintptr_t vertexAddress = reinterpret_cast<uintptr_t>(storage + kMeshCacheDataOffset);
-	uintptr_t indexAddress = vertexAddress + vertexCount * vertexSize;
-	// Same six words as queueCachedDraw, stored once and emitted inline.
-	commands[0] = 0x12000000 | format;
-	commands[1] = 0x10000000 | ((indexAddress >> 8) & 0x000f0000);
-	commands[2] = 0x02000000 | (indexAddress & 0x00ffffff);
-	commands[3] = 0x10000000 | ((vertexAddress >> 8) & 0x000f0000);
-	commands[4] = 0x01000000 | (vertexAddress & 0x00ffffff);
-	commands[5] = 0x04000000 | (drawPrimitive << 16) | indexCount;
-	sceKernelDcacheWritebackRange(storage + kMeshCacheDataOffset, meshCacheAlignedSize(nativeBytes) + kMeshCacheCommandBytes);
-	u8* snapshot = reinterpret_cast<u8*>(commands) + kMeshCacheCommandBytes;
-	if (snapshotListBytes) memcpy(snapshot, list, snapshotListBytes);
-	snapshot += meshCacheAlignedSize(snapshotListBytes);
-	for (const auto& range : savedInputs) if (range.begin && !range.generation) {
-		u32 bytes = range.end - range.begin;
-		memcpy(snapshot, range.begin, bytes); snapshot += meshCacheAlignedSize(bytes);
-	}
-	slot->list = list; slot->storage = storage; slot->listBytes = listBytes; slot->nativeBytes = nativeBytes;
-	slot->allocationBytes = total; slot->indexCount = indexCount; slot->vertexCount = vertexCount;
-	slot->primitiveCount = primitives; slot->rigidMatrix = matrix; slot->lastUse = ++sMeshCacheUse;
-	slot->matrixMask = matrixMask; slot->vertexSize = vertexSize;
-	slot->drawPrimitive = drawPrimitive; slot->indicesSaved = indicesSaved;
-	slot->verticesSaved = verticesSaved;
-	slot->hasTexCoordInputs = hasTexCoordInputs;
-	memcpy(slot->inputs, savedInputs, sizeof(slot->inputs));
-	sMeshCacheBytes += total;
-	meshCacheTag(*slot) = {list, listBytes};
-}
-
-// Retail lists contain thousands of short strips. Join compatible strips
-// with degenerate indices when that uses fewer vertices than triangle
-// expansion. Keep one draw per list; positions/matrices remain GE inputs.
-bool drawMeshList(const u8* input, const u8* end, bool useCache = true, u32 timingWeight = 1)
-{
-	const u8* listStart = input;
-	MeshCacheKey key;
-	if (useCache) {
-		u32 validationStart = timingWeight ? sceKernelGetSystemTimeLow() : 0;
-		MeshCacheEntry* cached = findCachedMesh(input, end - input);
-		if (timingWeight) sTimings.meshCacheValidation += (u32)(sceKernelGetSystemTimeLow() - validationStart) * timingWeight;
-		if (cached) {
-			const auto& saved = *reinterpret_cast<const MeshCacheKey*>(cached->storage);
-			const bool refresh = cached->hasTexCoordInputs && !meshTextureMatricesMatch(saved);
-			const u32 vertexBytes = cached->vertexCount * cached->vertexSize;
-			reserveDisplayListMemory(refresh ? vertexBytes : 0);
-			u8* storedVertices = cached->storage + kMeshCacheDataOffset;
-			u8* vertices = storedVertices;
-			cached->gpuEpoch = sMeshCacheEpoch;
-			u16* indices = reinterpret_cast<u16*>(storedVertices + vertexBytes);
-			if (refresh) {
-				vertices = static_cast<u8*>(sceGuGetMemory(vertexBytes));
-				const u32 inputOffset = (vertexBytes + cached->indexCount * sizeof(u16) + 3) & ~3U;
-				const auto* inputs = reinterpret_cast<const MeshTexCoordInput*>(storedVertices + inputOffset);
-				refreshMeshVertices(vertices, storedVertices, inputs, cached->vertexCount,
-				                    cached->vertexSize == sizeof(PspGxSkinnedVertex));
-				++sTimings.texCoordRefreshes;
-				sTimings.texCoordRefreshVertices += cached->vertexCount;
-			}
-			bool skinned = loadMeshMatrices(cached->matrixMask, cached->rigidMatrix);
-			submitVertices(vertices, cached->indexCount, cached->drawPrimitive, indices, skinned, !refresh,
-			               refresh ? nullptr : meshCacheCommands(*cached));
-			if (cached->drawPrimitive == GU_TRIANGLE_STRIP) {
-				++sTimings.stripDraws; sTimings.stripIndicesSaved += cached->indicesSaved;
-			}
-			sDebugBatchedPrimitives += cached->primitiveCount;
-			++sTimings.meshCacheHits;
-			sTimings.cachedVertices += cached->vertexCount;
-			sTimings.weldedVerticesSaved += cached->verticesSaved;
-			return true;
-		}
-	}
-	MeshLayout layout;
-	if (!meshLayout(layout)) return false;
-	MeshInputRange inputs[4] = {};
-	u32 vertexCount = 0, indexCount = 0, stripIndexCount = 0, primitiveCount = 0, matrixMask = 0;
-	bool allStrips = true;
-	for (const u8* scan = input; scan < end;) {
-		u8 command = *scan++;
-		if (command == GX_CMD_NOP) continue;
-		if (end - scan < 2) return false;
-		u32 count = readBig16(scan);
-		u32 indices = triangleIndexCount(command & GX_OPCODE_MASK, count);
-		if (!indices || (u32)(end - scan) / layout.stride < count) return false;
-		vertexCount += count;
-		indexCount += indices;
-		allStrips = allStrips && (command & GX_OPCODE_MASK) == GX_TRIANGLESTRIP;
-		// Duplicate the old last and new first index. For an odd prefix, one
-		// extra duplicate makes the new strip start with its original winding.
-		if (primitiveCount) stripIndexCount += 2 + (stripIndexCount & 1);
-		stripIndexCount += count;
-		++primitiveCount;
-		if (vertexCount > 65535) return false;
-		for (u32 i = 0; i < count; ++i) matrixMask |= 1U << meshMatrixIndex(scan + i * layout.stride, layout);
-		scan += count * layout.stride;
-	}
-	if (!vertexCount) return true;
-	const bool joinedStrips = allStrips && stripIndexCount < indexCount;
-	const u32 expandedIndexCount = indexCount;
-	if (joinedStrips) indexCount = stripIndexCount;
-	if (indexCount > 65535) return false;
-	const u32 drawPrimitive = joinedStrips ? GU_TRIANGLE_STRIP : GU_TRIANGLES;
-	u8 boneSlots[10] = {};
-	u32 matrixCount = 0, rigidMatrix = 0;
-	for (u32 i = 0; i < 10; ++i) if (matrixMask & (1U << i)) {
-		boneSlots[i] = matrixCount++;
-		rigidMatrix = i;
-	}
-	if (matrixCount > 8) return false;
-	bool skinned = matrixCount > 1;
-	const bool cacheable = useCache;
-	if (cacheable) meshCacheKey(key);
-	u32 vertexSize = skinned ? sizeof(PspGxSkinnedVertex) : sizeof(PspGxVertex);
-	u32 byteCount = vertexCount * vertexSize + indexCount * sizeof(u16);
-	// Align the auxiliary float inputs even when there is an odd index count.
-	const u32 texCoordOffset = (byteCount + 3) & ~3U;
-	const bool saveTexCoords = cacheable && key.generatedTexCoords
-	    && texCoordOffset + vertexCount * sizeof(MeshTexCoordInput) + 8 + kDisplayListCommandReserve <= sizeof(sGxDisplayList);
-	if (saveTexCoords) byteCount = texCoordOffset + vertexCount * sizeof(MeshTexCoordInput);
-	if (byteCount + 8 + kDisplayListCommandReserve > sizeof(sGxDisplayList)) return false;
-	reserveDisplayListMemory(byteCount);
-	u8* vertices = static_cast<u8*>(sceGuGetMemory(byteCount));
-	u16* indices = reinterpret_cast<u16*>(vertices + vertexCount * vertexSize);
-	auto* texCoordInputs = saveTexCoords ? reinterpret_cast<MeshTexCoordInput*>(vertices + texCoordOffset) : nullptr;
-	u32 base = 0, index = 0, uniqueCount = 0, primitiveNumber = 0;
-	beginMeshVertexWeld();
-	const bool tintVertices = prepareMaterialTint();
-	const bool paletteVertices = materialColourOverride();
-	const u32 paletteColour = paletteVertices ? materialPrimaryColour() : 0;
-	const PspGxAttribute& pos = sState.attributes[GX_VA_POS];
-	const PspGxAttribute& col = sState.attributes[GX_VA_CLR0];
-	const PspGxAttribute& uv = sState.attributes[meshUvAttribute()];
-	while (input < end) {
-		u8 command = *input++;
-		if (command == GX_CMD_NOP) continue;
-		u8 primitive = command & GX_OPCODE_MASK;
-		u32 count = readBig16(input);
-		for (u32 i = 0; i < count; ++i, input += layout.stride) {
-			u32 mapped = weldMeshVertex(input, layout.stride, primitiveNumber, uniqueCount);
-			sMeshVertexRemap[base + i] = mapped;
-			if (mapped != uniqueCount) continue;
-			++uniqueCount;
-			u8* destination = vertices + mapped * vertexSize;
-			if (skinned) {
-				PspGxSkinnedVertex* weighted = reinterpret_cast<PspGxSkinnedVertex*>(destination);
-				memset(weighted->weights, 0, sizeof(weighted->weights));
-				weighted->weights[boneSlots[meshMatrixIndex(input, layout)]] = 128;
-				destination = reinterpret_cast<u8*>(&weighted->vertex);
-			}
-			PspGxVertex& out = *reinterpret_cast<PspGxVertex*>(destination);
-			const f32* xyz = reinterpret_cast<const f32*>(pos.array + meshIndex(input, layout, GX_VA_POS) * pos.stride);
-			out.x = xyz[0]; out.y = xyz[1]; out.z = pos.count == GX_POS_XY ? 0.0f : xyz[2];
-			if (cacheable) inputs[0].include(xyz, pos.count == GX_POS_XY ? 8 : 12);
-			out.colour = sState.currentColour;
-			if (col.source != GX_NONE) {
-				const u8* colour = col.array + meshIndex(input, layout, GX_VA_CLR0) * col.stride;
-				memcpy(&out.colour, colour, 4);
-				if (cacheable) inputs[1].include(colour, 4);
-			}
-			if (paletteVertices) out.colour = paletteColour;
-			else if (tintVertices) out.colour = materialTint(out.colour);
-			out.u = out.v = 0.0f;
-			if (uv.source != GX_NONE) {
-				const f32* st = reinterpret_cast<const f32*>(uv.array + meshIndex(input, layout, meshUvAttribute()) * uv.stride);
-				out.u = st[0]; out.v = uv.count == GX_TEX_S ? 0.0f : st[1];
-				if (cacheable) inputs[2].include(st, uv.count == GX_TEX_S ? 4 : 8);
-			}
-			u32 textureMatrix = layout.offset[meshUvMatrixAttribute()] >= 0
-			    ? meshIndex(input, layout, meshUvMatrixAttribute()) : sState.texMatrix;
-			if (sState.normalTextureByPosition) textureMatrix = sState.texMatrix + meshMatrixIndex(input, layout) * 3;
-			if (texCoordInputs) texCoordInputs[mapped] = {out.x, out.y, out.z,
-			    sState.texSource == GX_TG_POS ? textureMatrix : (u32)GX_IDENTITY};
-			generateTexCoord(out, out.x, out.y, out.z, GX_TG_POS, textureMatrix);
-			if (sState.texSource >= GX_TG_TEX0 && sState.texSource <= GX_TG_TEX7) {
-				if (texCoordInputs) texCoordInputs[mapped] = {out.u,out.v,0,textureMatrix};
-				generateTexCoord(out,out.u,out.v,0,sState.texSource,textureMatrix);
-			}
-			if (sState.texSource == GX_TG_NRM) {
-				GXAttr normalAttr = layout.offset[GX_VA_NBT] >= 0 ? GX_VA_NBT : GX_VA_NRM;
-				const PspGxAttribute& normal = sState.attributes[normalAttr];
-				if (layout.offset[normalAttr] >= 0 && normal.array && normal.componentType == GX_F32) {
-					const f32* n = reinterpret_cast<const f32*>(normal.array + meshIndex(input, layout, normalAttr) * normal.stride);
-					generateTexCoord(out, n[0], n[1], n[2], GX_TG_NRM, textureMatrix);
-					if (texCoordInputs) texCoordInputs[mapped] = {n[0], n[1], n[2], textureMatrix};
-					if (cacheable) inputs[3].include(n, 12);
-				}
-			}
-		}
-		if (joinedStrips) {
-			// An even prefix ends with the next strip's correctly ordered edge.
-			// Continue it directly: no duplicated endpoints or connecting
-			// triangles are needed. Odd prefixes retain the parity-safe join.
-			const bool sharedEdge = index >= 2 && !(index & 1)
-			    && indices[index - 2] == sMeshVertexRemap[base]
-			    && indices[index - 1] == sMeshVertexRemap[base + 1];
-			if (index && !sharedEdge) {
-				u16 last = indices[index - 1];
-				bool oddPrefix = index & 1;
-				indices[index++] = last;
-				if (oddPrefix) indices[index++] = last;
-				indices[index++] = sMeshVertexRemap[base];
-			}
-			for (u32 i = sharedEdge ? 2 : 0; i < count; ++i) indices[index++] = sMeshVertexRemap[base + i];
-		} else if (primitive == GX_TRIANGLES) {
-			for (u32 i = 0; i < count; ++i) indices[index++] = sMeshVertexRemap[base + i];
-		} else if (primitive == GX_QUADS) {
-			for (u32 i = 0; i < count; i += 4) {
-				indices[index++] = sMeshVertexRemap[base + i]; indices[index++] = sMeshVertexRemap[base + i + 1]; indices[index++] = sMeshVertexRemap[base + i + 2];
-				indices[index++] = sMeshVertexRemap[base + i]; indices[index++] = sMeshVertexRemap[base + i + 2]; indices[index++] = sMeshVertexRemap[base + i + 3];
-			}
-		} else {
-			for (u32 i = 2; i < count; ++i) {
-				indices[index++] = sMeshVertexRemap[base + (primitive == GX_TRIANGLEFAN ? 0 : i - 2 + (i & 1))];
-				indices[index++] = sMeshVertexRemap[base + (primitive == GX_TRIANGLEFAN ? i - 1 : i - 1 - (i & 1))];
-				indices[index++] = sMeshVertexRemap[base + i];
-			}
-		}
-		base += count;
-		++primitiveNumber;
-	}
-	indexCount = index;
-	const u32 indicesSaved = joinedStrips ? expandedIndexCount - indexCount : 0;
-	const u32 verticesSaved = vertexCount - uniqueCount;
-	const u32 compactVertexBytes = uniqueCount * vertexSize;
-	memmove(vertices + compactVertexBytes, indices, indexCount * sizeof(u16));
-	indices = reinterpret_cast<u16*>(vertices + compactVertexBytes);
-	byteCount = compactVertexBytes + indexCount * sizeof(u16);
-	if (saveTexCoords) {
-		const u32 compactInputOffset = (byteCount + 3) & ~3U;
-		memmove(vertices + compactInputOffset, texCoordInputs, uniqueCount * sizeof(MeshTexCoordInput));
-		byteCount = compactInputOffset + uniqueCount * sizeof(MeshTexCoordInput);
-	}
-	sTimings.decodedVertices += uniqueCount;
-	if (skinned) sTimings.skinnedVertices += uniqueCount;
-	sTimings.weldedVerticesSaved += verticesSaved;
-	if (cacheable) cacheMesh(listStart, end - listStart, key, inputs, vertices, byteCount, indexCount,
-	                         uniqueCount, primitiveCount, rigidMatrix, matrixMask, vertexSize, saveTexCoords, drawPrimitive, indicesSaved, verticesSaved);
-	loadMeshMatrices(matrixMask, rigidMatrix);
-	submitVertices(vertices, indexCount, drawPrimitive, indices, skinned);
-	if (joinedStrips) { ++sTimings.stripDraws; sTimings.stripIndicesSaved += indicesSaved; }
-	sDebugBatchedPrimitives += primitiveCount;
-	return true;
-}
+#include "PspGxMesh.inl"
 
 bool bindSpecularLookup()
 {
@@ -1964,6 +1208,7 @@ bool bindSpecularLookup()
 	}
 	lookup->gpuEpoch = sMeshCacheEpoch;
 	sBoundTexture = nullptr; // Static lookup buffers have their own GPU lifetime.
+	sState.raster.knownValues &= ~2048U;
 	sceGuTexMode(GU_PSM_4444, 0, 0, GU_TRUE);
 	sceGuTexImage(0,256,8,256,lookup->pixels);
 	sceGuTexFilter(GU_LINEAR,GU_LINEAR);
@@ -1995,7 +1240,7 @@ bool bindSpecularLookup()
 namespace PikminPsp {
 void setPresentationInterval(u32 refreshes) { sPresentationInterval = refreshes ? refreshes : 1; }
 
-MeshValidationScope::MeshValidationScope() : previous(sMeshValidationScope), arrays{}, modelRevision(0) { sMeshValidationScope = this; }
+MeshValidationScope::MeshValidationScope() : previous(sMeshValidationScope), modelRevision(0) { sMeshValidationScope = this; }
 MeshValidationScope::~MeshValidationScope() { sMeshValidationScope = previous; }
 
 u64 nextMeshRevision()
@@ -2009,23 +1254,19 @@ void bindMeshRevision(u64 revision)
 	if (sMeshValidationScope) sMeshValidationScope->modelRevision = revision;
 }
 
-void validateMeshArray(GXAttr attribute, const void* source, u32 bytes)
-{
-	if (!sMeshValidationScope || (u32)attribute >= GX_VA_MAX_ATTR) return;
-	u32 start = sceKernelGetSystemTimeLow();
-	sMeshValidationScope->arrays[attribute] = validateMeshArrayStorage(source, bytes);
-	sTimings.arrayValidation += (u32)(sceKernelGetSystemTimeLow() - start);
-}
-
 void drawMovieFrame(const u16* pixels, u32 width, u32 height, u32 stride)
 {
 	if (!sState.listOpen || !pixels) return;
 	reserveDisplayListMemory(512);
+	publishTransientVertices();
+	sCachedDrawBatch = 0;
 	setGuEnabled(GU_DEPTH_TEST, false); setGuDepthMask(GU_TRUE);
 	setGuEnabled(GU_BLEND, false); setGuEnabled(GU_ALPHA_TEST, false); setGuEnabled(GU_CULL_FACE, false);
 	setGuEnabled(GU_FOG, false); setGuEnabled(GU_LIGHTING, false);
 	setGuPixelMask(0); sceGuScissor(0, 0, kScreenWidth, kScreenHeight);
 	setGuEnabled(GU_TEXTURE_2D, true);
+	setGuTextureMapping(GU_TEXTURE_COORDS, GU_POSITION);
+	sState.raster.knownValues &= ~2048U;
 	sceGuTexMode(GU_PSM_5650, 0, 0, GU_FALSE);
 	sceGuTexImage(0, 512, 512, stride, pixels);
 	setGuTextureFunction(GU_TFX_REPLACE, GU_TCC_RGB);
@@ -2055,8 +1296,8 @@ void GXBegin(GXPrimitive type, GXVtxFmt, u16 numVertices)
 	// Keep the original vertices followed by the expanded triangle list.  A
 	// four-vertex GX quad therefore needs room for 4 + 6 vertices, not 4 + 2.
 	u32 allocationCount = type == GX_QUADS ? (u32)numVertices + ((u32)numVertices / 4) * 6 : numVertices;
-	reserveDisplayListMemory(sizeof(PspGxVertex) * allocationCount);
-	sState.vertices = static_cast<PspGxVertex*>(sceGuGetMemory(sizeof(PspGxVertex) * allocationCount));
+	sState.vertices = static_cast<PspGxVertex*>(allocateTransientVertices(sizeof(PspGxVertex) * allocationCount));
+	if (!sState.vertices) sState.inPrimitive = false;
 }
 
 void PspGXPosition3f32(f32 x, f32 y, f32 z)
@@ -2138,7 +1379,9 @@ void PspGXWriteF32(f32) { }
 void PspGXEnd(void)
 {
 	if (!sState.inPrimitive) return;
-	if (materialColourOverride()) {
+	if (!paletteMaterial() && rampMaterial()) {
+		for (u32 i = 0; i < sState.vertexCount; ++i) sState.vertices[i].colour = rampPrimaryColour(sState.vertices[i].colour);
+	} else if (materialColourOverride()) {
 		u32 colour = materialPrimaryColour();
 		for (u32 i = 0; i < sState.vertexCount; ++i) sState.vertices[i].colour = colour;
 	} else if (prepareMaterialTint()) {
@@ -2149,10 +1392,7 @@ void PspGXEnd(void)
 		generateTexCoord(vertex, vertex.x, vertex.y, vertex.z);
 	}
 	if (sState.verticesPretransformed) {
-		ScePspFMatrix4 identity = identityMatrix();
-		sceGuSetMatrix(GU_MODEL, &identity);
-		++sTimings.modelMatrixUploads;
-		sState.guPositionMatrixValid = false;
+		loadGuIdentityMatrix();
 	} else loadGuPositionMatrix(sState.currentPositionMatrix);
 	if (sState.primitive == GX_QUADS) {
 		u32 sourceCount = sState.vertexCount;
@@ -2182,6 +1422,7 @@ GXFifoObj* GXInit(void*, u32)
 	snapshotPerformanceCounters();
 	sTimings.start = sceKernelGetSystemTimeLow();
 	memset(&sState, 0, sizeof(sState));
+	sTevRampDirty = true;
 	sMeshTimingSequence = 0;
 	sState.currentColour = 0xffffffff;
 	sState.specularMaterial = (GXColor){255,255,255,255};
@@ -2205,6 +1446,7 @@ GXFifoObj* GXInit(void*, u32)
 	setGuEnabled(GU_SCISSOR_TEST, true);
 	setGuEnabled(GU_CLIP_PLANES, true);
 	sceGuShadeModel(GU_SMOOTH);
+	sceGuTexLevelMode(GU_TEXTURE_AUTO, kTextureLevelBias);
 	setGuFrontFace(GU_CW);
 	setGuDepthMask(GU_FALSE); setGuDepthFunction(GU_GEQUAL);
 	setGuEnabled(GU_DEPTH_TEST, false); setGuEnabled(GU_BLEND, false);
@@ -2218,7 +1460,7 @@ GXFifoObj* GXInit(void*, u32)
 	sceGuSetMatrix(GU_VIEW, &identity);
 	sceGuSetMatrix(GU_MODEL, &identity);
 	sState.guPositionMatrixValid = false;
-	sceGuFinish();
+	finishGuList();
 	sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
 	meshCacheGpuIdle();
 	sceDisplayWaitVblankStart();
@@ -2242,9 +1484,24 @@ GXFifoObj* GXInit(void*, u32)
 
 void GXSetProjection(const Mtx44 matrix, GXProjectionType)
 {
-	ScePspFMatrix4 converted = projectionMatrix(matrix);
+	// GX clips z to [-w,0] while the GE uses [-w,w]. Remapping doubles the
+	// precision of the 16-bit depth buffer and restores far clipping.
+	Mtx44 remapped;
+	memcpy(remapped, matrix, sizeof(remapped));
+	for (u32 column = 0; column < 4; ++column) remapped[2][column] = matrix[2][column] * 2 + matrix[3][column];
+	ScePspFMatrix4 converted = projectionMatrix(remapped);
 	sceGuSetMatrix(GU_PROJECTION, &converted);
 	sState.transform3D = true;
+	// Unit view-space planes for culling: left, right, bottom, top, eye.
+	sState.viewPlanesValid = true;
+	for (u32 i = 0; i < 5; ++i) {
+		f32* plane = sState.viewPlanes[i];
+		for (u32 column = 0; column < 4; ++column)
+			plane[column] = matrix[3][column] + (i < 4 ? matrix[i / 2][column] * (i & 1 ? -1.0f : 1.0f) : 0.0f);
+		f32 length = sqrtf(plane[0]*plane[0] + plane[1]*plane[1] + plane[2]*plane[2]);
+		if (length < 1e-8f) { plane[0] = plane[1] = plane[2] = 0; plane[3] = 1; continue; } // Orthographic: w is constant.
+		for (u32 column = 0; column < 4; ++column) plane[column] /= length;
+	}
 }
 
 void GXLoadPosMtxImm(const Mtx matrix, u32 id)
@@ -2399,7 +1656,7 @@ void GXCopyDisp(void*, GXBool clear)
 	// Rotate the phase so a stable draw order samples all material positions.
 	sMeshTimingSequence = sDebugFrameCount;
 	u32 waitStart = sceKernelGetSystemTimeLow();
-	sceGuFinish();
+	finishGuList();
 	sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
 	meshCacheGpuIdle();
 	sTimings.presentWait += (u32)(sceKernelGetSystemTimeLow() - waitStart);
@@ -2450,26 +1707,13 @@ void GXCopyTex(void* destination, GXBool clear) {
 	if (!destination || !sState.listOpen || !sState.copyDestWidth || !sState.copyDestHeight) return;
 	if (sState.copyFormat != GX_TF_I8 && sState.copyFormat != GX_TF_RGB565) return;
 	u32 copyStart = sceKernelGetSystemTimeLow();
-	sceGuFinish(); sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+	finishGuList(); sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
 	meshCacheGpuIdle();
 	const u32* framebuffer = reinterpret_cast<const u32*>((reinterpret_cast<uintptr_t>(sceGeEdramGetAddr()) | 0x40000000U) + sState.drawBufferOffset);
 	copyFramebuffer(static_cast<u8*>(destination), framebuffer);
 	// Refresh in place: DGX caches the active Texture pointer and may omit
 	// GXLoadTexObj when this same render target is sampled again.
-	for (u32 i = 0; i < ARRAY_SIZE(sTextureCache); ++i) {
-		PspGxTexture& texture = sTextureCache[i];
-		if (texture.source != destination || !texture.pixels || texture.format != sState.copyFormat) continue;
-		for (u32 y = 0; y < texture.activeHeight; ++y) {
-			for (u32 x = 0; x < texture.activeWidth; ++x) {
-				u32 colour = decodeTexturePixel(static_cast<const u8*>(destination), texture.sourceWidth, texture.format,
-				                                x * texture.sourceWidth / texture.activeWidth,
-				                                y * texture.sourceHeight / texture.activeHeight);
-				texture.pixels[texturePixelOffset(x, y, texture.storageWidth, texture.storageHeight)] = rgbaTo4444(colour & 255, (colour >> 8) & 255,
-				                                                       (colour >> 16) & 255, colour >> 24);
-			}
-		}
-		sceKernelDcacheWritebackRange(texture.pixels, texture.byteCount);
-	}
+	refreshCopiedTexture(destination, sState.copyFormat);
 	sceGuStart(GU_DIRECT, sGxDisplayList);
 	sceGuTexFlush();
 	if (clear) {
@@ -2512,7 +1756,7 @@ void GXSetTexCoordGen2(GXTexCoordID id, GXTexGenType type, GXTexGenSrc source, u
 	if ((u32)id < 8) sState.texGens[id] = {type, source, matrix};
 	if (id == GX_TEXCOORD0) { sState.texSource = source; sState.texType = type; sState.texMatrix = matrix; }
 }
-void GXSetNumTevStages(u8 count) { sState.tevStageCount = count; }
+void GXSetNumTevStages(u8 count) { sState.tevStageCount = count; sTevRampDirty = true; }
 void GXSetTevOp(GXTevStageID stage, GXTevMode mode)
 {
 	// The convenience API must replace stale combiner recipes as well.
@@ -2545,6 +1789,7 @@ void GXSetTevOp(GXTevStageID stage, GXTevMode mode)
 }
 void GXSetTevColorIn(GXTevStageID stage, GXTevColorArg a, GXTevColorArg b, GXTevColorArg c, GXTevColorArg d)
 {
+	sTevRampDirty = true;
 	if ((u32)stage < 16) { auto& info = sState.stages[stage]; info.colour[0]=a; info.colour[1]=b; info.colour[2]=c; info.colour[3]=d; }
 	if (stage == GX_TEVSTAGE0) {
 		sState.multiplyTevColour0 = a == GX_CC_ZERO && d == GX_CC_ZERO
@@ -2561,7 +1806,9 @@ void GXSetTevAlphaIn(GXTevStageID stage, GXTevAlphaArg a, GXTevAlphaArg b, GXTev
 	// the RGB TEV presets), preserving the particle's animated alpha.
 	if (stage == GX_TEVSTAGE0)
 		sState.particleColourEnabled = a == GX_CA_ZERO && b == GX_CA_TEXA && c == GX_CA_A0 && d == GX_CA_ZERO;
+	sTevRampDirty = true;
 	if ((u32)stage < 16) {
+		auto& info = sState.stages[stage]; info.alpha[0]=a; info.alpha[1]=b; info.alpha[2]=c; info.alpha[3]=d;
 		u16 mask = 1U << stage;
 		if (a == GX_CA_ZERO && b == GX_CA_A0 && c == GX_CA_KONST && d == GX_CA_ZERO) sState.registerAlphaStages |= mask;
 		else sState.registerAlphaStages &= ~mask;
@@ -2569,16 +1816,28 @@ void GXSetTevAlphaIn(GXTevStageID stage, GXTevAlphaArg a, GXTevAlphaArg b, GXTev
 }
 void GXSetTevColorOp(GXTevStageID stage, GXTevOp op, GXTevBias bias, GXTevScale scale, GXBool, GXTevRegID output)
 {
+	sTevRampDirty = true;
 	if ((u32)stage < 16) { auto& info = sState.stages[stage]; info.op=op; info.bias=bias; info.scale=scale; info.output=output; }
 	if (stage == GX_TEVSTAGE0) { sState.tevColourOp = op; sState.tevColourBias = bias; sState.tevColourScale = scale; }
 }
 void GXSetTevAlphaOp(GXTevStageID stage, GXTevOp op, GXTevBias bias, GXTevScale scale, GXBool, GXTevRegID out)
 {
+	sTevRampDirty = true;
+	if ((u32)stage < 16) { auto& info = sState.stages[stage]; info.alphaOp=op; info.alphaBias=bias; info.alphaScale=scale; info.alphaOutput=out; }
 	if (stage == GX_TEVSTAGE3) sState.paletteFinalAlphaOp = op == GX_TEV_ADD && bias == GX_TB_ZERO
 	    && scale == GX_CS_SCALE_1 && out == GX_TEVPREV;
 }
+void setTevRegister(GXTevRegID reg, s16 r, s16 g, s16 b, s16 a)
+{
+	if ((u32)reg >= 4) return;
+	const TevRegister value = {{r, g, b, a}};
+	if (!memcmp(&sState.tevRegisters[reg], &value, sizeof(value))) return;
+	sState.tevRegisters[reg] = value;
+	sTevRampDirty = true;
+}
 void GXSetTevColor(GXTevRegID reg, GXColor colour)
 {
+	setTevRegister(reg, colour.r, colour.g, colour.b, colour.a);
 	// TEV registers and raster material color are independent GX state.
 	// Writing a black environment/konst color must not blacken later draws.
 	if (reg == GX_TEVREG0) {
@@ -2588,14 +1847,16 @@ void GXSetTevColor(GXTevRegID reg, GXColor colour)
 }
 void GXSetTevColorS10(GXTevRegID reg, GXColorS10 colour)
 {
+	setTevRegister(reg, colour.r, colour.g, colour.b, colour.a);
 	if (reg == GX_TEVREG0) sState.tevColour0 = colour;
 }
-void GXSetTevKColor(GXTevKColorID id, GXColor colour) { if ((u32)id < 4) sState.konstColours[id] = colour; }
-void GXSetTevKColorSel(GXTevStageID, GXTevKColorSel) { }
-void GXSetTevKAlphaSel(GXTevStageID stage, GXTevKAlphaSel selector) { if ((u32)stage < 16) sState.konstAlphaSelectors[stage] = selector; }
+void GXSetTevKColor(GXTevKColorID id, GXColor colour) { if ((u32)id < 4) sState.konstColours[id] = colour; sTevRampDirty = true; }
+void GXSetTevKColorSel(GXTevStageID stage, GXTevKColorSel selector) { if ((u32)stage < 16) sState.konstColourSelectors[stage] = selector; sTevRampDirty = true; }
+void GXSetTevKAlphaSel(GXTevStageID stage, GXTevKAlphaSel selector) { if ((u32)stage < 16) sState.konstAlphaSelectors[stage] = selector; sTevRampDirty = true; }
 void GXSetTevSwapMode(GXTevStageID, GXTevSwapSel, GXTevSwapSel) { }
 void GXSetTevSwapModeTable(GXTevSwapSel, GXTevColorChan, GXTevColorChan, GXTevColorChan, GXTevColorChan) { }
 void GXSetTevOrder(GXTevStageID stage, GXTexCoordID coord, GXTexMapID map, GXChannelID channel) {
+	sTevRampDirty = true;
 	if ((u32)stage < 16) { auto& info=sState.stages[stage]; info.texCoord=coord; info.texMap=map; info.channel=channel; info.ordered=true; }
 }
 
@@ -2610,13 +1871,15 @@ void GXInitTexObj(GXTexObj* object, void* image, u16 width, u16 height, GXTexFmt
 	texture->image3 = reinterpret_cast<u32>(image);
 	texture->format = format;
 	texture->flags = mipmap ? 1 : 0;
+	texture->mode1 = 1; // GX defaults to linear filtering.
+	verifyTextureSource(image);
 }
 void GXInitTexObjLOD(GXTexObj* object, GXTexFilter minFilter, GXTexFilter magFilter, f32, f32, f32, GXBool, GXBool,
 	                 GXAnisotropy)
 {
 	if (!object) return;
 	GXTexObjPriv* texture = reinterpret_cast<GXTexObjPriv*>(object);
-	texture->mode1 = (minFilter != GX_NEAR || magFilter == GX_LINEAR) ? 1 : 0;
+	texture->mode1 = (minFilter != GX_NEAR || magFilter != GX_NEAR) ? 1 : 0;
 }
 void GXLoadTexObj(GXTexObj* object, GXTexMapID id)
 {
@@ -2628,7 +1891,9 @@ void GXLoadTexObj(GXTexObj* object, GXTexMapID id)
 	GXTexObjPriv* source = reinterpret_cast<GXTexObjPriv*>(object);
 	u16 width = source->image0 >> 16;
 	u16 height = source->image0 & 0xffff;
-	PspGxTexture* texture = convertTexture(reinterpret_cast<void*>(source->image3), width, height, source->format);
+	const u32 sWrap = (source->mode0 >> 16) & 0xffff, tWrap = source->mode0 & 0xffff;
+	PspGxTexture* texture = convertTexture(reinterpret_cast<void*>(source->image3), width, height, source->format,
+	                                       sWrap == GX_MIRROR, tWrap == GX_MIRROR);
 	if (!texture) {
 		++sDebugTextureFailures;
 		++sTimings.textureFailures;
@@ -2641,17 +1906,7 @@ void GXLoadTexObj(GXTexObj* object, GXTexMapID id)
 	sBoundTexture = texture;
 	texture->gpuEpoch = sMeshCacheEpoch;
 	sState.textureLoadFailed = false;
-	sceGuTexMode(texture->nativeFormat, 0, 0,
-	             texture->nativeFormat == GU_PSM_4444 && textureSwizzled(texture->storageWidth, texture->storageHeight) ? GU_TRUE : GU_FALSE);
-	sceGuTexImage(0, texture->storageWidth, texture->storageHeight, texture->storageWidth, texture->pixels);
-	setGuTextureFunction(GU_TFX_MODULATE, GU_TCC_RGBA);
-	int filter = source->mode1 ? GU_LINEAR : GU_NEAREST;
-	sceGuTexFilter(filter, filter);
-	u32 sWrap = (source->mode0 >> 16) & 0xffff;
-	u32 tWrap = source->mode0 & 0xffff;
-	sceGuTexWrap(sWrap == GX_CLAMP ? GU_CLAMP : GU_REPEAT, tWrap == GX_CLAMP ? GU_CLAMP : GU_REPEAT);
-	sceGuTexScale((f32)texture->activeWidth / texture->storageWidth, (f32)texture->activeHeight / texture->storageHeight);
-	sceGuTexOffset(0.0f, 0.0f);
+	bindTexture(*texture, source->mode1, sWrap, tWrap);
 	sState.textureEnabled = true;
 }
 void GXInvalidateTexAll(void) { }
@@ -2710,7 +1965,7 @@ static void drawMaterialList(void* displayList, u32 byteCount)
 	PikminPsp::PerformanceScope timing(PikminPsp::PerformanceMesh, timingWeight);
 	const u8* input = static_cast<const u8*>(displayList);
 	const u8* end = input + byteCount;
-	if (drawMeshList(input, end, true, timingWeight)) return;
+	if (drawMeshList(input, end, timingWeight)) return;
 	++sTimings.fallbackLists;
 	while (input < end) {
 		u8 command = *input++;
@@ -2761,13 +2016,14 @@ void GXCallDisplayList(void* displayList, u32 byteCount)
 	bool extraPass = false;
 	for (u32 i = 1; i < MIN(sState.tevStageCount, 16); ++i)
 		if (secondaryTexturePass(sState.stages[i]) || specularStage(sState.stages[i])) extraPass = true;
-	if (!extraPass) { drawMaterialList(displayList, byteCount); return; }
+	if (!extraPass || rampMaterial()) { drawMaterialList(displayList, byteCount); return; }
 
 	// Like the OOT PSP two-texture path, each pass has its own UV/color
 	// stream. Persistent geometry remains immutable while the GE consumes it.
 	const PspGxState saved = sState;
 	drawMaterialList(displayList, byteCount);
 	const GuRasterState baseRaster = sState.raster;
+	const bool baseOrdered = meshOrdered();
 	const u32 opacity = paletteMaterial() ? palettePrimaryColour() >> 24 : sState.currentColour >> 24;
 	for (u32 i = 1; i < MIN(saved.tevStageCount, 16); ++i) {
 		const auto& stage = saved.stages[i];
@@ -2796,6 +2052,7 @@ void GXCallDisplayList(void* displayList, u32 byteCount)
 			    && sState.attributes[meshUvMatrixAttribute()].source == GX_NONE;
 			sState.materialPassColour = GU_RGBA(255,255,255,pass == MaterialMultiply ? 255 : opacity);
 		}
+		sState.overlayOrdered = baseOrdered;
 		prepareMaterialOverlay(baseRaster, pass);
 		u32 draws = sDebugDrawCalls;
 		drawMaterialList(displayList, byteCount);
@@ -2811,6 +2068,7 @@ void GXCallDisplayList(void* displayList, u32 byteCount)
 	GuRasterState actualRaster = sState.raster;
 	sState = saved;
 	sState.raster = actualRaster;
+	sTevRampDirty = true;
 	sState.guPositionMatrixValid = false;
 	if (restoreFailed) { sState.textureLoadFailed = true; sState.textureEnabled = false; }
 }

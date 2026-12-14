@@ -1,7 +1,39 @@
 #pragma once
 #include "types.h"
+#include <stdint.h>
 
 namespace PikminPsp {
+// Exact old start+(target-start)*sample/80 ramp, with divisions only when
+// preparing a voice. Remainder accumulation preserves truncation toward zero.
+class AudioVolumeRamp {
+public:
+	AudioVolumeRamp(s32 start, s32 target) : value(start), remainder(0) {
+		s32 delta = target-start;
+		step = delta/80; fraction = delta%80;
+		direction = fraction < 0 ? -1 : 1;
+		if (fraction < 0) fraction = -fraction;
+	}
+	s32 next() {
+		s32 result = value;
+		value += step; remainder += fraction;
+		if (remainder >= 80) { value += direction; remainder -= 80; }
+		return result;
+	}
+private:
+	s32 value, step, fraction, remainder, direction;
+};
+
+// Wave data remains immutable during a voice. Remember the cache lines
+// acquired by the ME so adjacent AFC blocks can reuse the same clean data.
+struct AudioSampleWindow {
+	uintptr_t begin = 0, end = 0;
+	bool acquire(uintptr_t address, u32 bytes) {
+		if (address >= begin && address+bytes <= end) return false;
+		begin = address & ~uintptr_t(63); end = (address+bytes+63) & ~uintptr_t(63);
+		return true;
+	}
+};
+
 inline s16 audioClamp(s32 value)
 {
 	return value < -32768 ? -32768 : value > 32767 ? 32767 : value;
